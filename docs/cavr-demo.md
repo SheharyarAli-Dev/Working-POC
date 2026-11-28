@@ -548,6 +548,189 @@ either). It does not rescue the verdict: without the file there is nothing to ve
 
 ---
 
+## Using ASENT with an AI coding agent
+
+The Claude Code hook (README, "Using ASENT with an AI coding agent"): every Bash or Monitor command the agent runs
+goes through `.claude/hooks/asent-check.sh`, which runs `asent hook claude-code`. Here the hook is called exactly
+as Claude Code calls it: the PreToolUse JSON on stdin of `sh .claude/hooks/asent-check.sh`.
+
+Every block marked **Recorded output** is the real output of the command above it, run on 2026-11-28 at commit
+`cf3d299`, Python 3.14.4, WSL2, with internet access (live PyPI and OSV) and the CAVR sandbox image built. The
+project is a fresh copy of `demo_project/InvoiceHub` committed on `main` in a scratch folder, called `$S` below
+(the long scratch path is shortened to `$S` in the outputs; nothing else is changed). `ASENT_DATA` is a scratch
+folder holding only a copy of the sandbox image's build record, so these runs add nothing to the dashboard's
+verdict log.
+
+```bash
+cp -r demo_project/InvoiceHub $S/InvoiceHub && cd $S/InvoiceHub
+git init -q -b main && git add -A && git commit -qm base
+asent hook install claude-code          # prints the diff below; then commit .claude/
+git add -A && git commit -qm hook
+hook() { printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":"%s","description":"install"}}' \
+          "$PWD" "$1" | sh .claude/hooks/asent-check.sh; echo "exit $?"; }
+```
+
+**Recorded output** (`asent hook install claude-code`):
+
+```text
+--- a/.claude/settings.json
++++ b/.claude/settings.json
+@@ -0,0 +1,18 @@
++{
++  "hooks": {
++    "PreToolUse": [
++      {
++        "matcher": "Bash|Monitor",
++        "hooks": [
++          {
++            "type": "command",
++            "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh\"",
++            "timeout": 300,
++            "onFailure": "block",
++            "statusMessage": "ASENT CAVR: checking package installs"
++          }
++        ]
++      }
++    ]
++  }
++}
+.claude/settings.json: changed
+.claude/hooks/asent-check.sh: written
+Claude Code hook: package installs the agent runs are checked by CAVR (fail-closed). Commit .claude/ with .asent/ so every clone is checked; installs stay blocked until .asent/ is reviewed and on the base branch.
+```
+
+### H1 — `pip install pypdf==6.21.4` -> VERIFIED, rewritten, exit 0
+
+```bash
+hook "pip install pypdf==6.21.4"
+```
+
+**Recorded output** (one line, wrapped here):
+
+```text
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": "ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/heads/main (branch main) at c5a8889ce259. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded.",
+ "updatedInput": {"command": "pip install --isolated --disable-pip-version-check --no-input --index-url https://pypi.org/simple/ --require-hashes --no-deps --only-binary :all: -r $S/data/cavr/hook/verified-6c3793776e6b3c3d.txt", "description": "install"},
+ "additionalContext": "ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/heads/main (branch main) at c5a8889ce259. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded. Time: 4.0 s of the hook's 270 s (verification 3.8 s, of which deep 0.0 s; repair 0.0 s)."}}
+exit 0
+```
+
+`"ask"`: Claude Code shows the user the rewritten command to approve; the hook never auto-approves. The file holds
+`pypdf==6.21.4 --hash=sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c`. In a chain only the
+install is replaced: `hook "cd app && pip install pypdf==6.21.4 && pytest -q"` gave the `updatedInput.command`
+`cd app && pip install --isolated ... -r $S/data/cavr/hook/verified-6c3793776e6b3c3d.txt && pytest -q` (the same
+options as H1, shortened here to `...`). The same request as a Monitor command (`"tool_name":"Monitor"`) gave the
+same rewrite and `"ask"`.
+
+Running a rewritten command for real: `hook "python3 -m pip install --target $S/target pypdf==6.21.4"` returned
+`python3 -m pip install --isolated --disable-pip-version-check --no-input --index-url https://pypi.org/simple/
+--require-hashes --no-deps --only-binary :all: --target $S/target -r $S/data/cavr/hook/verified-6c3793776e6b3c3d.txt`
+(`--target` is carried). **Recorded output** of running it (last lines of pip):
+
+```text
+  Using cached pypdf-6.21.4-py3-none-any.whl (410 kB)
+Installing collected packages: pypdf
+Successfully installed pypdf-6.21.4
+```
+
+### H2 — `pip install left-pad==1.0` -> BLOCK, exit 2
+
+**Recorded output:**
+
+```text
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip install left-pad==1.0: BLOCK (gate / NOT_ON_ALLOWLIST): left-pad is not on the project allowlist
+Policy: .asent/ of refs/heads/main (branch main) at c5a8889ce259.
+Time: 0.2 s of the hook's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
+Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
+exit 2
+```
+
+`pip install pypdf==6.19.0` with the shipped policy is also a BLOCK (`NOT_ON_ALLOWLIST`: "pypdf 6.19.0 is not an
+approved version; approved: pypdf==6.21.4").
+
+### H3 — `pip install pypdf==6.19.0`, approved and locked on `main` -> REJECTED with OSV ids and repair, exit 2
+
+For this case only, `pypdf==6.19.0` was added to `approved_requirements` and the lockfile entry set to 6.19.0,
+committed on `main` (`git commit -qam "demo: approve and lock pypdf 6.19.0"`); it was reset afterwards.
+
+**Recorded output:**
+
+```text
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip install pypdf==6.19.0: REJECTED (advisories / KNOWN_VULNERABILITY): pypdf==6.19.0: pypdf 6.19.0 is affected by 18 known advisories: GHSA-39mj-jf6j-2qj3, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w and 15 more
+  OSV: 18 advisories: GHSA-39mj-jf6j-2qj3, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w and 15 more
+  repair: proposes pin pypdf==6.21.4 (re-check VERIFIED); not applied
+Policy: .asent/ of refs/heads/main (branch main) at 744765cee9d3.
+Time: 9.5 s of the hook's 270 s (verification 2.8 s, of which deep 0.0 s; repair 6.5 s).
+Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
+exit 2
+```
+
+### H4 — the deep stage inside the hook -> UNRESOLVED with the deep line, exit 2
+
+The demo adapter with one more `PdfReader` call outside its guard (`def quick(path): return PdfReader(path)` appended
+to `app/pdf_adapter.py`, not committed): the fast gate escalates, and the deep stage runs in the sandbox.
+
+**Recorded output:**
+
+```text
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip install pypdf==6.21.4: UNRESOLVED (deep / SCOPE_NOT_CHECKABLE): pypdf==6.21.4: pypdf 6.21.4: run 1 (the canary-only run): 10 event(s) could not be judged; first: FILE_READ is granted for the label 'invoice_documents', which CAVR cannot map to paths (mapping labels to paths is future work) (imports newfstatat /usr/bin/jbig2dec = ENOENT, trace line 5015)
+  deep: pypdf==6.21.4 UNRESOLVED SCOPE_NOT_CHECKABLE - FILE_READ newfstatat /usr/bin/jbig2dec = ENOENT in the canary-only run (no trigger needed)
+Policy: .asent/ of refs/heads/main (branch main) at c5a8889ce259.
+Time: 10.8 s of the hook's 270 s (verification 10.6 s, of which deep 7.2 s; repair 0.0 s).
+CAVR could not decide, so the install is blocked (fail-closed). Tell the user the reason; do not work around the check.
+exit 2
+```
+
+On an earlier run (commit `72b011f`) without the image's build record in `ASENT_DATA`, the same request gave
+`deep: not run (deep stage off: asent-cavr-sandbox:local exists but has no build record at .../sandbox-image.json
+...; build it with docker/cavr-sandbox/build.sh)` and was blocked as UNRESOLVED (reachability / SINK_REACHABLE).
+
+### H5 — pip run through another program -> VERIFIED but blocked, exit 2
+
+```bash
+hook "poetry run pip install pypdf==6.21.4"
+```
+
+**Recorded output:**
+
+```text
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- poetry run pip install pypdf==6.21.4: VERIFIED, but it cannot run as the hash-pinned install of the verified files: the install is run through `poetry`; run it as a plain command
+Policy: .asent/ of refs/heads/main (branch main) at c5a8889ce259.
+Time: 2.5 s of the hook's 270 s (verification 2.3 s, of which deep 0.0 s; repair 0.0 s).
+Run the install as a plain `pip install name==version` command (or `python -m pip install ...`) so CAVR can pin it to the verified files.
+exit 2
+```
+
+### H6 — asent not installed -> installs blocked with the install instructions, exit 2
+
+```bash
+printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":"cd app\\npip install pypdf==6.21.4"}}' "$PWD" \
+  | PATH=/usr/bin:/bin sh .claude/hooks/asent-check.sh; echo "exit $?"
+```
+
+**Recorded output** (the install is on the second line of the command):
+
+```text
+ASENT blocked this command (fail-closed): it may install a Python package, and the asent command is not installed (not found on PATH), so CAVR cannot check it.
+Install or upgrade ASENT, then retry:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC
+(or set ASENT_BIN to the asent executable). Do not work around this check; tell the user if ASENT cannot be installed.
+exit 2
+```
+
+`pytest -q`, a command that names no installer, gave exit 0 and no output, with asent (`hook "pytest -q"`) and
+without it.
+
+### What this does not guarantee
+
+The hook can be bypassed on purpose: deleting `.claude/`, `disableAllHooks`, an untrusted workspace, an install
+made by code the agent writes and runs, pip run through a program the hook does not know, or a policy change
+committed to the local `main` (the hook trusts the local refs). It catches the agent's ordinary installs early and
+tells it why. The guarantee is the required `asent gate` check on the pull request (docs/asent-gate.md), which
+reads the base commit's `.asent/` and cannot be switched off locally.
+
 ## Numbers for the supervisor's report
 
 With terminal B running (the **Metrics** tab shows the same numbers as three tables):

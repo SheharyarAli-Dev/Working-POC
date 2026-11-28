@@ -232,6 +232,56 @@ reviewed `.asent/` folder (start with `scripts/asent init`) and exits 0 ACCEPT, 
 [docs/asent-gate.md](docs/asent-gate.md) (usage, GitHub Actions, what each module needs) and
 [docs/asent-config.md](docs/asent-config.md) (the `.asent/` schema).
 
+### Using ASENT with an AI coding agent
+
+CAVR can check the packages an AI coding agent installs, before the install runs. For Claude Code this is a
+PreToolUse hook on the Bash and Monitor tools ([hooks reference](https://code.claude.com/docs/en/hooks)).
+
+**Set up once per repository; every clone is then connected.** `asent init` writes the hook together with the
+starter `.asent/` (`asent init --no-agent-hook` skips it). In a repository that already has `.asent/`, run
+`asent hook install claude-code`. Both print the diff of `.claude/settings.json`, merge with what is there, and
+write `.claude/hooks/asent-check.sh`. Commit `.asent/` and `.claude/`:
+
+```bash
+asent init                      # or, with .asent/ already there: asent hook install claude-code
+git add .asent .claude && git commit -m "ASENT config and Claude Code hook"
+asent hook uninstall            # removes only the ASENT handler and the unmodified script
+```
+
+What the agent sees, for every Bash (or Monitor) command it runs:
+
+| The command | What happens |
+| :--- | :--- |
+| no package install (`pytest`, `git status`, `pip list`, ...) | passes untouched (the check took 0.21–0.28 s per command on the development machine) |
+| `pip install X==Y`, `python -m pip install ...`, `-r requirements.txt`, also inside `&&` chains | CAVR's `verify_request` on exactly what would be installed, with the policy of the **base branch's** `.asent/` (never the working tree's) |
+| VERIFIED | the install is rewritten to the hash-pinned install of exactly the verified files (`--require-hashes --no-deps --only-binary :all: -r <file>`), and Claude Code asks the user to approve the rewritten command. pip cannot resolve or download anything CAVR did not check |
+| REJECTED, BLOCK | blocked (exit 2); the agent gets the rule, the reason, the OSV ids, the deep line with its cause and the repair proposal if there is one |
+| UNRESOLVED, an internal error, no answer within 270 s | blocked, with the reason (fail-closed) |
+| uv pip, pipx, poetry add; `bash -c '...'`, `su -c`, `$(...)`, loops; pip run through another program (`poetry run`, `conda run`, `docker exec`, `flock`, ...) | verified when possible, but blocked even when VERIFIED: their text cannot be rewritten to the pinned form |
+| `uv add`, `uv sync`, `uv run`, `poetry install`, conda, pipenv, pdm, `pip download` / `wheel` / `lock` | blocked |
+| `--index-url`, `PIP_INDEX_URL=...`, computed arguments or subcommands (`pip install $PKG`, `pip $SUB`), a shell reading a pipe (`echo 'pip install x' \| sh`) | blocked |
+| asent not installed, or failing to start | commands that name a package installer are blocked with the install instructions; other commands pass |
+
+The deep stage runs inside the hook when Docker and the CAVR sandbox image are there (at most 150 s of
+sandbox time per command), and the message reports the time used. Installs stay blocked until `.asent/` is reviewed (the
+starter flag removed) and on the base branch, as for `asent gate`.
+
+Needs Claude Code v2.1.295 or later for `onFailure: "block"` (a hook that cannot start or times out then blocks
+too); on older versions the hook's own 270 s deadline still blocks. Monitor commands reach the hook from v2.1.314. Claude Code runs project hooks only after the
+workspace trust dialog has been accepted.
+
+**These local checks can be bypassed on purpose.** A developer or an agent can delete `.claude/`, set
+`disableAllHooks`, work in an untrusted folder, install from code it writes and runs (`python -c`, a script, a
+script piped to a shell), run pip through a program the hook does not know (or on another host with `ssh`), or
+commit a policy change to the local `main` (the hook trusts the local refs: origin/HEAD, else main or master).
+The hook stops the common, honest mistakes early and tells the agent why; **the guarantee is the required
+`asent gate` check on every pull request**: the template `docs/gate/asent-pr.yml` (calling
+`.github/workflows/asent-gate.yml`, see [docs/asent-gate.md](docs/asent-gate.md)), made a required status check in
+branch protection. It runs on the pull request's commits with the base commit's `.asent/`, and no local setting
+can switch it off.
+
+A recorded run of every case: [docs/cavr-demo.md](docs/cavr-demo.md), "Using ASENT with an AI coding agent".
+
 ---
 
 ## 5. Scope & Explicit Capabilities

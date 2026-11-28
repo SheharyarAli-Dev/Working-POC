@@ -6887,3 +6887,181 @@ advisories 127, repair 31 and eval 83 passed; with pipeline, 333 passed. `cavr_e
    recordings, and the report now says so. In general rule 4 can move a requested version from UNRESOLVED to
    REJECTED, when `versions` names it in another spelling ("2.0" for 2.0.0, "v1.0" for 1.0). That is the
    fail-closed direction. No change can move a result to OK or VERIFIED.
+
+## Step H-1 — FR-1 capture for AI coding agents: the Claude Code hook (PR 1 of the agent-hook plan) (2026-11-28)
+
+### Ch 6 Implementation
+
+- `backend/cavr/agent_command.py::parse_command(text, cwd)`: a POSIX-shell lexer (quotes, escapes, `$(...)`,
+  backticks, here-documents, redirections) that splits one Bash command into simple commands and returns each
+  `Install`. It skips reserved words, `NAME=value` and wrappers (`sudo`, `env`, `timeout`, ...), follows a literal
+  `cd` (also `cd DIR || exit`), and reads `bash -c` / `eval` / `$(...)` / `su -c` again up to `MAX_DEPTH` 4.
+  Programs in `RUNNERS` (`poetry run`, `conda run`, `docker exec`, `flock`, ...) are searched for an installer
+  program. An install is rewritable (plain `pip` / `python -m pip`, with its text span), verifiable but not
+  rewritable (nested, compound, run through a runner, uv pip, pipx, poetry add), or blocked (computed arguments or
+  subcommands, unknown directory, `PIP_*`/`UV_*` variables, a shell reading a pipe, other installers).
+  `rewrite_text` replaces spans.
+- `backend/cavr/base_policy.py::read_base_policy(start)`: the top level, its default branch (origin/HEAD, main,
+  master), only `.asent/` of that commit exported blob by blob, `loader.load`, CAVR enabled with a policy.
+  Anything else is UNRESOLVED with a rule.
+- `backend/integrations/git_adapter.py::export_commit(..., paths=None)` (owner-approved): an optional pathspec
+  after `--`; plain relative paths only.
+- `backend/cavr/agent_hook.py::main`: reads the PreToolUse JSON, parses, and calls `decide` in a worker thread
+  joined for `DEADLINE_SECONDS` 270 (the settings timeout is 300). `decide` runs `verify_request` per install
+  (deep stage when `sandbox_image.image_identity()` is ok, fixed `DEEP_BUDGET` 150 s), and `propose_repair` for
+  REJECTED packages within what is left. All VERIFIED and rewritable on the Bash or Monitor tool: exit 0 with
+  `permissionDecision "ask"` and `updatedInput` (every field kept, `command` rewritten to `<program> install
+  PIP_INSTALL_OPTIONS <carried options> -r <file>`, the file from `pip_shim.install_plan`). Otherwise exit 2 with
+  the rule, the reason, what was not captured, the OSV ids, the deep line (`commands/report.py::cavr_deep`), the
+  repair line, the policy, the time and an instruction.
+- `backend/cavr/agent_hook_install.py::install / uninstall` and `backend/cavr/hook_assets/asent-check.sh`: merge
+  one handler `{"type": "command", "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh\"",
+  "timeout": 300, "onFailure": "block"}` under matcher `Bash|Monitor`. The script runs `asent hook claude-code`;
+  when asent is missing or fails it blocks commands whose input (JSON escapes `\n`, `\t`, `\r` as spaces; quotes
+  and backslashes removed, and separately turned into spaces) names an installer.
+- `backend/cli.py` (owner-approved): `asent hook claude-code | install claude-code | uninstall`;
+  `asent init` installs the hook unless `--no-agent-hook`.
+- `vscode-asent/src/report.ts` (owner-approved): `deepLine` (a port of `cavr_deep`, with Python `str()` /
+  truthiness), plus reason and "deep: not run" lines per package.
+- Docs: README "Using ASENT with an AI coding agent", `docs/cavr-demo.md` H1–H6 (recorded live at `cf3d299`).
+
+### Design decisions
+
+- **"ask", not "allow", for the rewritten command.** The docs: `updatedInput` combined with "allow" auto-approves,
+  with "ask" it "show[s] the modified input to the user". The user confirms a command the agent did not write.
+  Alternative "allow": no prompt, but the user's own permission prompts would be skipped.
+- **Rewrite to the hash-pinned form (D3, Maryam's decision).** Allowing the original command would let pip resolve
+  and download again (`test_a_verified_install_never_pulls_an_unverified_dependency` shows the original command
+  installing helper 3.0). Forms whose text cannot be replaced are blocked even when VERIFIED. Options are carried
+  only from an allowlist (`--user`, `--target`, ...); any other option blocks.
+- **Policy from the base branch only.** The working tree's `.asent/` is what the agent can edit. A lockfile in the
+  working tree can only narrow the policy (`requirement_gate` NOT_IN_LOCKFILE), so it is read from there.
+- **A lexer, not a regex.** `p''ip install`, `echo "pip install"` and `cd app && pip install -r r.txt` need shell
+  quoting and sequencing; a regex either misses the first or blocks the second.
+- **Exit 2 for every failure, `onFailure: "block"`, and an own deadline.** The docs: other exit codes and
+  timeouts do not block unless `onFailure: "block"` (v2.1.295+); the 270 s deadline covers older versions.
+- **asent missing: block installer-looking commands only (D2).** Blocking every command would make a fresh clone
+  unusable; the fallback is a regex over the input with quotes removed.
+- **Fixed deep budget in the hook.** The budget is part of the cache key (`deep_stage.identity`); a budget cut to
+  the time left would change the key on every call.
+- **Matcher `Bash|Monitor`, not `Bash` (review).** The docs: a Bash matcher also runs for Monitor commands "but its
+  allow and updatedInput have no effect on them"; with a matcher that includes Monitor, "allow and updatedInput
+  apply". With `Bash` alone, a VERIFIED Monitor install would have been shown to the user unrewritten.
+- **Shell form `sh "${CLAUDE_PROJECT_DIR}/..."`, not exec form (review).** The docs prefer exec form but give no
+  minimum version for `args`; a version ignoring it would run bare `sh` on the hook JSON. Shell form with the
+  placeholder in double quotes is the documented alternative. `sh` means the executable bit does not matter.
+- **Runners are a list, not "any program".** Scanning every program's arguments for `pip` would block
+  `echo pip install x` and `git commit -m "pip install x"`; the list names programs that run their arguments.
+
+### Requirements covered
+
+- FR-1 (Intercept Before Execution): an agent's `pip install` becomes a capture record before anything runs.
+  Check: `test_plain_pip_install`, `test_and_chain_finds_the_install_and_follows_cd`.
+- FR-2 (requirement gate): BLOCK before any download from the base policy. Check:
+  `test_block_is_exit_2_and_downloads_nothing`, `test_the_policy_comes_from_the_base_branch_not_the_working_tree`.
+- FR-3 (real artifact hash): a VERIFIED install runs with the verified SHA-256 only. Check:
+  `test_a_file_that_differs_from_the_verified_one_is_refused` (real pip).
+- FR-7 (repair proposal) shown to the agent. Check: `test_rejected_names_the_rule_the_osv_ids_and_the_repair`.
+- NFR fail closed: every error, timeout, unknown form or missing asent blocks. Check: the "errors and the deadline
+  block" tests and `test_a_fresh_clone_with_the_committed_files_blocks_installs_without_asent`.
+
+### Ch 7 Test cases
+
+| Test ID | Purpose | Input | Expected | Result |
+|---|---|---|---|---|
+| `test_cavr_agent_command.py` (169) | parsing | non-installs, 11 pip spellings, chains, quotes, extras, prefixes, wrappers, `--index-url`, env variables, `cd`, nesting, here-docs, uv/pipx/poetry/conda, rewrite | as listed in each test | pass |
+| `test_quote_splicing_does_not_hide_pip` (4) | edge | `p''ip`, `\pip`, `pi\p` | found | pass |
+| `test_installer_environment_variables_block` (5) | edge | `PIP_INDEX_URL=...`, `export ...`, `env ...` | blocked | pass |
+| `test_verified_is_rewritten_to_the_hash_pinned_install_and_asks_the_user` | allow path | pypdf 6.21.4 | exit 0, "ask", fields kept, file = name==version --hash | pass |
+| `test_rewrite_keeps_the_rest_of_the_chain_and_the_carried_options` | chain | `cd app && FOO=1 python -m pip install --user -q ... > log && pytest -q` | only the install replaced | pass |
+| `test_rejected_names_the_rule_the_osv_ids_and_the_repair` | REJECTED | pypdf 6.19.0 locked | exit 2, OSV ids, repair pin | pass |
+| `test_block_is_exit_2_and_downloads_nothing` (2) | BLOCK | left-pad, reqeusts | NOT_ON_ALLOWLIST / DENYLIST, 0 downloads | pass |
+| `test_custom_index_blocks_before_any_download` (3) | `--index-url`, `-i`, `--extra-index-url` | | UNRESOLVED, "not captured (custom index)" | pass |
+| `test_a_verified_install_that_cannot_be_rewritten_blocks` (5) | VERIFIED, not rewritable | bash -c, ( ), uv pip, poetry add, pipx | exit 2 | pass |
+| `test_pip_run_through_another_program_is_found_and_not_rewritable` (16), `test_a_command_string_given_to_su_or_script_is_read` (5) | review BLOCKER 1 | `poetry run pip install`, `conda run -n env ...`, `docker exec`, `flock /tmp/pip pip ...`, `su -c`, `script -qc` | found, not rewritable | pass |
+| `test_runners_without_an_install_pass` (6) | no false positive | `poetry run pytest`, `docker run img pip list`, ... | `[]` | pass |
+| `test_a_computed_subcommand_or_module_blocks` (9), `test_a_shell_reading_commands_from_a_pipe_blocks_when_an_installer_is_named` (4) | review MAJOR 2, 3 | `pip $SUB`, `python -m $M install`, `echo 'pip install x' \| sh`, `bash -s` | blocked | pass |
+| `test_a_monitor_command_is_rewritten_like_a_bash_one`, `..._from_a_tool_whose_input_cannot_be_rewritten_blocks` | review BLOCKER 3 | Monitor / PowerShell | ask / exit 2 | pass |
+| `test_a_redacted_option_value_is_not_carried` | review MINOR 1 | `--proxy http://user:secret@...` | exit 2, password not in the message | pass |
+| `test_a_hook_input_that_cannot_be_used_blocks` (6), `test_an_error_in_the_*_blocks` (3), `test_no_answer_within_the_deadline_blocks` | failures | bad JSON, raising reader / pipeline / parser, slow transport | exit 2 | pass |
+| `test_deep_rejected_shows_the_deep_line_cause_and_time` | deep | escalated, FakeDeep REJECTED | deep line with "caused by CI=true", "of which deep 2.0 s" | pass |
+| `test_a_verified_install_never_pulls_an_unverified_dependency` | D3 | real pip, local index with helper 2.0 and 3.0 | original: 3.0; rewritten: top 1.0 + helper 2.0, 3.0 never requested | pass |
+| `test_a_file_that_differs_from_the_verified_one_is_refused` | hash pinning | helper 2.0 swapped on the index | pip fails on the hash, nothing installed | pass |
+| `test_cavr_base_policy.py` (20) | base policy, `export_commit(paths=)` | feature branch, origin/HEAD, no repo / branch / `.asent/`, starter, disabled, symlink, bad paths | OK only for the committed base | pass |
+| `test_cavr_agent_hook_install.py` (44) | settings and script | other settings, twice, outdated and first-version handlers, non-ASCII, refusals, uninstall round trip, script without asent / with failing asent, fresh clone | as listed | pass |
+| `test_without_asent_installs_on_a_new_line_after_a_tab_or_in_a_windows_path_are_blocked` (6), `test_a_real_block_is_passed_through_after_a_warning_line` | review BLOCKER 2, MAJOR 4 | `cd app\npip install`, tab, `C:\venv\Scripts\pip.exe`, a warning before the header | blocked; the real answer passed through | pass |
+| `test_cavr_agent_hook_cli.py` (14) | CLI | install / uninstall / dry run / init / `--no-agent-hook` / script running the real CLI | as listed | pass |
+| `report.test.ts` "CAVR deep line, cause and reason" (17) | panel | 14 recorded sandbox runs + 3 cases | the recorded `deep_line` text; order reason, deep, repair | pass |
+
+Runs (CAVR + CLI tests per commit): commit 1, 2407 passed and `test_wheel_holds_nothing_else` failed on the
+untracked new module, then passed once it was staged (with the remaining 352 tests); commits 2, 3 and 4: 2529,
+2563 and 2586 passed. Commit 5 changes no Python (the tree that passed 2586); `npm test` 110 passing. Review
+fixes (`cf3d299`): 2643 passed. The hook check on a non-install command took 0.21–0.28 s (3 runs of
+`asent hook claude-code` on `ls -la && git status`). Full suite at the end of PR 1: 3539 passed, 97 skipped,
+1 xfailed; `npm test` 110 passing.
+
+### Defects found and fixed
+
+- Commit 2: a custom-index block said only "the request was not fully captured". Fix: the message lists the
+  capture's `unsupported` / `errors` entries ("not captured (custom index): ...").
+- Commit 2: the local test index was skipped by pip (no Content-Type); test-side fix.
+- Commit 5: an existing panel test expected the repair line right after the package line; updated, as the reason
+  line now comes between them.
+- Live demo: a wrapper without `PYTHONPATH` made `asent` fail to start; the script blocked the installs with the
+  install instructions as designed.
+- Review (fixed in `cf3d299`, tests above):
+  - BLOCKER 1: `poetry run pip install` and the like passed unchecked. Fix: `RUNNERS`, `STRING_RUNNERS`.
+  - BLOCKER 2: the script's fallback missed an install after a JSON `\n` or `\t`. Fix: escapes become spaces; two
+    normalisations.
+  - BLOCKER 3: matcher `Bash` drops `updatedInput` for Monitor commands. Fix: `Bash|Monitor`, Monitor rewritable.
+  - MAJOR 1: exec form on a version without `args`. Fix: shell form.
+  - MAJOR 2: computed subcommand or module. Fix: blocked.
+  - MAJOR 3: a shell reading a pipe. Fix: blocked when an installer is named.
+  - MAJOR 4: a real block was recognised only on the first stderr line. Fix: anywhere.
+  - MINOR 1 (redacted values), 2 (file count), 4 (`cd || exit`), 5 (non-ASCII), 8 (`..`), 9 (`deep_row`), 10
+    (README numbers), 11 (this line), 12 (commit contents): fixed. MINOR 3, 6, 7: in Known limitations.
+- Review (cavr-reviewer): 1 pass, FIX FIRST (3 BLOCKER / 4 MAJOR / 12 MINOR); all BLOCKER and MAJOR fixed after the pass, not re-reviewed; 3 open MINOR (3, 6, 7, documented).
+
+### Known limitations / deferred
+
+- Not seen: installs from code the agent writes and runs (`python -c`, scripts), aliases and functions defined
+  outside the command. The required PR check (`asent gate`) is the guarantee.
+- uv pip, pipx and poetry add are verified but always blocked (no hash-pinned rewrite); uv add/sync, poetry
+  install, conda, pipenv, `pip download/wheel/lock` are blocked outright.
+- The tree is verified for the interpreter asent runs under; a different target interpreter can only fail on
+  the hashes (fail closed), not install other files.
+- Monitor commands reach the hook from Claude Code v2.1.314; other tools with a command (for example PowerShell)
+  are blocked even when VERIFIED.
+- The hook trusts the local refs: without origin/HEAD the base is the local `main` / `master`, which an agent can
+  commit to (review MINOR 7). The PR gate reads the PR's base commit.
+- At the 270 s deadline the process exits; a sandbox container still running is left to its own limits (review
+  MINOR 3).
+- Without asent, the fallback greps the whole hook input, so a path such as `/home/u/pip/` in `cwd` blocks every
+  command until asent is installed (review MINOR 6; fail closed).
+- Programs that run other programs but are not in `RUNNERS`, and `ssh host pip install` (another host), pass.
+- `onFailure` needs Claude Code v2.1.295+; project hooks do not run in an untrusted workspace.
+- The editor check, venv guard, pre-commit check and `asent mcp`: PR 2 (commits 7–12).
+
+### Tool disclosure (Ch 8.7)
+
+- **Generated by Claude Code:** all code, tests, docs and these notes, after reading the hooks, settings and MCP
+  pages of code.claude.com (2026-11-28). **Decided by Maryam:** D1 (`paths=`), D2, D3 (rewrite through
+  `updatedInput`, block when not possible), D4, the two-PR split and the test requirements. **Verified by:** the
+  tests above, real pip against a local index, and the live runs in `docs/cavr-demo.md` (real PyPI, OSV and the
+  sandbox).
+
+### Supervisor Q&A prep
+
+1. **Can the agent edit `.asent/` to allow its own package?** No. The hook reads `.asent/` from the base branch's
+   commit (`read_base_policy`), and an uncommitted or feature-branch edit is not the authority
+   (`test_the_policy_comes_from_the_base_branch_not_the_working_tree`).
+2. **After VERIFIED, could pip still install something else?** No. The command is replaced by
+   `pip install --isolated --index-url https://pypi.org/simple/ --require-hashes --no-deps --only-binary :all:
+   -r <file>`, with one `name==version --hash=sha256:...` line per verified file. A different file fails the hash,
+   and no dependency is resolved (both shown with the real pip).
+3. **What if asent is not installed on a teammate's machine?** The committed script blocks every command that
+   names an installer, with the install instructions, and lets other commands through (H6). Newlines and tabs in
+   the command are handled (`test_without_asent_installs_on_a_new_line_...`).
+4. **Which ordinary agent commands still install without CAVR seeing them?** Code the agent writes and runs, a
+   script piped to a shell that names no installer, programs not in `RUNNERS`, and `ssh`. Each is listed in Known
+   limitations; the PR gate still checks the requirements files.
