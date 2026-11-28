@@ -49,7 +49,10 @@ REPAIR_MARGIN_SECONDS = 10
 MAX_INPUT_BYTES = 1_000_000
 MAX_LINES_PER_INSTALL = 8
 EXIT_ALLOW, EXIT_BLOCK = 0, 2
-REWRITE_TOOLS = {"Bash"}  # updatedInput has no effect for others (e.g. Monitor commands); they are blocked instead
+# Tools whose input the hook may rewrite. The docs: with a matcher that includes Monitor "the hook gets the Monitor
+# call's own input, and allow and updatedInput apply" (agent_hook_install.MATCHER is "Bash|Monitor"). Any other tool
+# with a command is blocked even when VERIFIED.
+REWRITE_TOOLS = {"Bash", "Monitor"}
 HEADER = "ASENT CAVR blocked this command (fail-closed); nothing was installed."
 
 # pip install options that are carried into the hash-pinned install: they change where or how verbosely the
@@ -246,7 +249,7 @@ def _store(store):
 def _rewrite(command, rows, run) -> dict:
     """{ok, command, files} or {ok: False, why: {row index: reason}}: every install as the hash-pinned pip install."""
     from backend.cavr import pip_shim
-    why, replacements, files = {}, [], []
+    why, replacements, files, count = {}, [], [], 0
     for index, row in enumerate(rows):
         install = row["install"]
         if install.no_rewrite or install.span is None or not install.program_text:
@@ -259,11 +262,12 @@ def _rewrite(command, rows, run) -> dict:
             continue
         path = _write_plan(run.data_root, lines)
         files.append(str(path))
+        count += len(lines)
         arguments = [*pip_shim.PIP_INSTALL_OPTIONS, *options, "-r", str(path)]
         replacements.append((install.span, f"{install.program_text} install " + " ".join(shlex.quote(a) for a in arguments)))
     if why:
         return {"ok": False, "why": why}
-    return {"ok": True, "command": rewrite_text(command, replacements), "files": files}
+    return {"ok": True, "command": rewrite_text(command, replacements), "files": files, "count": count}
 
 
 def carried_options(record) -> tuple[list[str], str | None]:
@@ -274,6 +278,8 @@ def carried_options(record) -> tuple[list[str], str | None]:
             continue
         if name not in CARRIED_OPTIONS:
             return [], f"the option {name} cannot be carried into the hash-pinned install"
+        if isinstance(value, str) and "***@" in value:
+            return [], f"the value of {name} holds a password that the capture redacted, so it cannot be carried"
         carried += [name] if value is None else [name, value]
     return carried, None
 
@@ -291,10 +297,8 @@ def _write_plan(data_root: Path, lines: list[str]) -> Path:
 
 def _allow_output(tool_input, rewrite, rows, run, policy) -> dict:
     verified = ", ".join(f"{p['package']}=={p['version']}" for row in rows for p in row["verdict"].get("packages") or [])
-    files = sum(len(((p.get("evidence") or {}).get("tree") or {}).get("nodes") or [])
-                for row in rows for p in row["verdict"].get("packages") or [])
     summary = (f"ASENT CAVR VERIFIED {verified or 'the request'} against {policy['reason']}. The install was rewritten "
-               f"to install exactly the {files} verified file(s) (pip --require-hashes --no-deps); nothing else can be "
+               f"to install exactly the {rewrite['count']} verified file(s) (pip --require-hashes --no-deps); nothing else can be "
                "downloaded.")
     return {"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -308,11 +312,12 @@ def _allow_output(tool_input, rewrite, rows, run, policy) -> dict:
 # --- the block message --------------------------------------------------------------------------------------------
 
 def _block_lines(rows, policy, run, tool_name) -> list[str]:
+    from backend.cavr.capture import redact
     lines = [HEADER]
     kinds = set()
     for row in rows:
         install, verdict = row["install"], row["verdict"]
-        label = _short(install.raw)
+        label = _short(redact(install.raw))  # a URL password in the command is not repeated
         if install.problem:
             lines.append(f"- {label}: blocked: {install.problem}")
             kinds.add("UNRESOLVED")
@@ -344,7 +349,7 @@ def _block_lines(rows, policy, run, tool_name) -> list[str]:
 
 def _package_lines(row, run) -> list[str]:
     from backend.cavr.advisories import summarise_ids
-    from backend.cavr.gate_adapter import _deep_row
+    from backend.cavr.gate_adapter import deep_row as report_deep_row
     from backend.commands.report import cavr_deep
     lines = []
     for package in row["verdict"].get("packages") or []:
@@ -359,7 +364,7 @@ def _package_lines(row, run) -> list[str]:
                for match in advisory.get("affected") or []]
         if ids:
             lines.append(f"  OSV: {len(ids)} advisories: {summarise_ids(ids)}")
-        deep_row = _deep_row(evidence)
+        deep_row = report_deep_row(evidence)
         if deep_row is not None:
             # The same text as `asent report` (backend/commands/report.py: cavr_deep), from a one-row report.
             report = {"modules": {"CAVR": {"evidence_id": "hook"}}, "assurance": {"evidence": [{"evidence_id": "hook",

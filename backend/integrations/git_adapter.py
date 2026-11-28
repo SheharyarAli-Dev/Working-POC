@@ -62,7 +62,8 @@ def export_commit(repository,sha,dest,paths=None):
     """
     dest=Path(dest)
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):raise ValueError(f'export destination is not a new directory: {dest}')
-    if paths is not None and (not paths or not all(isinstance(p,str) and p and not p.startswith(('-','/')) and ':' not in p for p in paths)):
+    if paths is not None and (not paths or not all(isinstance(p,str) and p and not p.startswith(('-','/')) and ':' not in p
+                                                    and '..' not in PurePosixPath(p).parts for p in paths)):
         raise ValueError(f'unsupported export paths: {paths!r}')
     pathspec=[] if paths is None else ['--',*paths]
     listing=_git_raw(repository,'ls-tree','-r','-l','-z','--full-tree',sha,*pathspec)

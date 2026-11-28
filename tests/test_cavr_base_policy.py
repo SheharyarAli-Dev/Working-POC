@@ -104,7 +104,7 @@ def test_export_paths_of_a_missing_directory_is_empty(tmp_path):
     assert list(out.iterdir()) == []
 
 
-@pytest.mark.parametrize("paths", [[], ["-x"], ["/abs"], [":(glob)*"], [""], [5]])
+@pytest.mark.parametrize("paths", [[], ["-x"], ["/abs"], [":(glob)*"], [""], [5], ["../outside"], [".asent/../.."]])
 def test_export_paths_must_be_plain_relative_paths(tmp_path, paths):
     repo = GateRepo(tmp_path / "repo")
     sha = repo.commit({"a.txt": "a"})

@@ -4,18 +4,24 @@
 
     .claude/hooks/asent-check.sh   the hook script (`hook_assets/asent-check.sh`): runs `asent hook claude-code`
                                    and blocks installs, fail-closed, when asent is missing or fails
-    .claude/settings.json          one PreToolUse handler on the Bash tool, merged into what is there:
-                                   {"type": "command", "command": "sh",
-                                    "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh"],
+    .claude/settings.json          one PreToolUse handler, matcher "Bash|Monitor", merged into what is there:
+                                   {"type": "command",
+                                    "command": "sh \"${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh\"",
                                     "timeout": 300, "onFailure": "block", "statusMessage": ...}
 
-Why this form (https://code.claude.com/docs/en/hooks, read 2026-11-28): exec form (`args`) is what the docs
-recommend for a path placeholder; `sh` as the executable means the script's executable bit does not matter;
-`onFailure: "block"` makes a script that cannot start, exits with another code than 0 or 2, or times out block the
-call (v2.1.295 or later; the hook's own deadline covers older versions); the timeout is in seconds.
+Why this form (https://code.claude.com/docs/en/hooks, read 2026-11-28):
+- matcher "Bash|Monitor": a Bash-only matcher also runs for Monitor commands, "but its allow and updatedInput have
+  no effect on them"; with a matcher that includes Monitor "the hook gets the Monitor call's own input, and allow
+  and updatedInput apply", so a VERIFIED Monitor install is rewritten too.
+- shell form, the placeholder in double quotes as the docs show it: every version runs it with `sh -c`. The exec
+  form (`args`) has no documented minimum version, and a version that ignored `args` would run bare `sh` with the
+  hook JSON on stdin as a script (review of PR 1). `sh` means the script's executable bit does not matter.
+- `onFailure: "block"`: a script that cannot start, exits with another code than 0 or 2, or times out blocks the
+  call (v2.1.295 or later; the hook's own deadline covers older versions). The timeout is in seconds.
 
-Merging: every other key, hook event, matcher group and handler is kept as it is. A handler of ours (its command or
-an argument ends with `.claude/hooks/asent-check.sh`) is updated in place, and installing twice changes nothing.
+Merging: every other key, hook event, matcher group and handler is kept as it is. Handlers of ours (the command or
+an argument ends with `.claude/hooks/asent-check.sh`; older forms too) are replaced by one in a "Bash|Monitor"
+group, and installing twice changes nothing.
 A settings file that is not a JSON object, a `hooks` / `PreToolUse` of the wrong type, a symlinked `.claude/`,
 `.claude/hooks/` or settings file, or a different file already at the script's path are refused before anything
 is written. Writes are atomic (a temporary file, then `os.replace`). The result carries a unified diff of
@@ -38,9 +44,9 @@ SCRIPT_RELATIVE = ".claude/hooks/asent-check.sh"
 SETTINGS_RELATIVE = ".claude/settings.json"
 TEMPLATE = Path(__file__).resolve().parent / "hook_assets" / "asent-check.sh"
 SCRIPT_MARKER = "# asent-check-version:"
-MATCHER = "Bash"
+MATCHER = "Bash|Monitor"
 EVENT = "PreToolUse"
-HANDLER = {"type": "command", "command": "sh", "args": ["${CLAUDE_PROJECT_DIR}/" + SCRIPT_RELATIVE],
+HANDLER = {"type": "command", "command": 'sh "${CLAUDE_PROJECT_DIR}/' + SCRIPT_RELATIVE + '"',
            "timeout": HOOK_TIMEOUT_SECONDS, "onFailure": "block",
            "statusMessage": "ASENT CAVR: checking package installs"}
 
@@ -81,7 +87,7 @@ def install(repository, dry_run: bool = False) -> dict:
         else:
             target["hooks"].append(dict(HANDLER))
         new["hooks"][EVENT] = kept
-    new_text = old_text if new == settings else json.dumps(new, indent=2) + "\n"
+    new_text = old_text if new == settings else json.dumps(new, indent=2, ensure_ascii=False) + "\n"
     script_change = _script_change(script_path, install=True)
     result = _result(root, settings_path, script_path, old_text, new_text, script_change)
     if not dry_run:
@@ -110,7 +116,7 @@ def uninstall(repository, dry_run: bool = False) -> dict:
             del hooks[EVENT]
             if not hooks:
                 del new["hooks"]
-    new_text = (json.dumps(new, indent=2) + "\n") if new != settings else old_text
+    new_text = (json.dumps(new, indent=2, ensure_ascii=False) + "\n") if new != settings else old_text
     script_change = _script_change(script_path, install=False)
     result = _result(root, settings_path, script_path, old_text, new_text, script_change)
     if not dry_run:

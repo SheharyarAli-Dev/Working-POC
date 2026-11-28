@@ -1,7 +1,7 @@
 #!/bin/sh
 # ASENT CAVR check for Claude Code: a PreToolUse hook on the Bash tool (https://code.claude.com/docs/en/hooks).
 # Written by `asent init` or `asent hook install claude-code`; removed by `asent hook uninstall claude-code`.
-# asent-check-version: 1
+# asent-check-version: 2
 #
 # Fail closed. `asent hook claude-code` decides: exit 0 lets the command through (for a VERIFIED install, rewritten
 # to the hash-pinned install of the verified files), exit 2 blocks it with the reason on stderr for the agent.
@@ -21,7 +21,7 @@ if command -v "$asent" >/dev/null 2>&1; then
       rm -f "$err_file"
       exit 0
     fi
-    if [ "$status" -eq 2 ] && head -n 1 "$err_file" | grep -q '^ASENT'; then
+    if [ "$status" -eq 2 ] && grep -q '^ASENT CAVR blocked' "$err_file"; then
       cat "$err_file" >&2
       rm -f "$err_file"
       exit 2
@@ -36,8 +36,13 @@ else
   why="the asent command is not installed (not found on PATH)"
 fi
 
-if printf '%s' "$input" | tr -d "'\"\\\\" |
-   grep -Eiq '(^|[^A-Za-z0-9_.-])(pip[0-9.]*|pipx|uvx?|poetry|pipenv|pdm|conda|mamba|micromamba|easy_install|pip-sync|rye)(\.exe)?([^A-Za-z0-9_-]|$)'; then
+# The input is JSON: a newline, tab or carriage return in the command is written \n, \t, \r; they become spaces.
+# The text is then searched twice: with quotes and backslashes removed (p''ip, pi\p) and with them turned into
+# spaces (C:\venv\pip.exe). Either match blocks.
+installers='(^|[^A-Za-z0-9_.-])(pip[0-9.]*|pipx|uvx?|poetry|pipenv|pdm|conda|mamba|micromamba|easy_install|pip-sync|rye)(\.exe)?([^A-Za-z0-9_-]|$)'
+spaced=$(printf '%s' "$input" | sed 's/\\[nrt]/ /g')
+if printf '%s' "$spaced" | tr -d "'\"\\\\" | grep -Eiq "$installers" ||
+   printf '%s' "$spaced" | tr "'\"\\\\" '   ' | grep -Eiq "$installers"; then
   cat >&2 <<EOF
 ASENT blocked this command (fail-closed): it may install a Python package, and $why, so CAVR cannot check it.
 Install or upgrade ASENT, then retry:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC

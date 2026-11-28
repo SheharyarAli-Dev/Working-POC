@@ -118,7 +118,7 @@ def _row_contract(contract: dict) -> dict:
     return {**contract, "required": required, "confidence": contract.get("rule")}
 
 
-def _deep_row(evidence: dict):
+def deep_row(evidence: dict):
     """The package's deep result for the report, or None when the deep stage did not run for it."""
     deep = evidence.get("deep")
     if not isinstance(deep, dict):
@@ -292,7 +292,7 @@ def analyze_pipeline(context, store, outdir, emit, settings=None):
                                   for n in tree.get("nodes") or []],
                    "advisories": [{key: advisory.get(key) for key in ADVISORY_FIELDS} for advisory in evidence.get("advisories") or []],
                    "contract": _row_contract(evidence.get("contract") or {}),
-                   "deep": _deep_row(evidence),
+                   "deep": deep_row(evidence),
                    "repair": None}
             if package.get("status") == "REJECTED" and settings.get("repair", True):
                 row["repair"] = _repair(verdict, package, project, policy, name, data_root, context, settings, repair_spent)

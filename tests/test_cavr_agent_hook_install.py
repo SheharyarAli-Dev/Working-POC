@@ -48,8 +48,9 @@ OTHER = {
 
 def test_install_in_a_fresh_project(tmp_path):
     result = install(tmp_path)
-    assert settings(tmp_path) == {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [HANDLER]}]}}
-    assert HANDLER == {"type": "command", "command": "sh", "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh"],
+    assert settings(tmp_path) == {"hooks": {"PreToolUse": [{"matcher": "Bash|Monitor", "hooks": [HANDLER]}]}}
+    # Shell form (no `args`): every Claude Code version runs it with `sh -c`, and the docs' quoting for a placeholder.
+    assert HANDLER == {"type": "command", "command": 'sh "${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh"',
                        "timeout": 300, "onFailure": "block", "statusMessage": "ASENT CAVR: checking package installs"}
     script = tmp_path / ".claude" / "hooks" / "asent-check.sh"
     assert script.read_text() == script_text() and script.stat().st_mode & stat.S_IXUSR
@@ -57,15 +58,20 @@ def test_install_in_a_fresh_project(tmp_path):
     assert result["diff"].startswith("--- a/.claude/settings.json\n+++ b/.claude/settings.json\n")
 
 
-def test_install_keeps_every_other_setting_and_joins_the_bash_group(tmp_path):
+def test_install_keeps_every_other_setting_and_adds_its_own_group(tmp_path):
     write_settings(tmp_path, OTHER)
     install(tmp_path)
     new = settings(tmp_path)
     assert {key: new[key] for key in ("permissions", "env")} == {key: OTHER[key] for key in ("permissions", "env")}
     assert new["hooks"]["PostToolUse"] == OTHER["hooks"]["PostToolUse"]
-    edit, bash = new["hooks"]["PreToolUse"]
-    assert edit == OTHER["hooks"]["PreToolUse"][0]
-    assert bash["matcher"] == "Bash" and bash["hooks"] == [OTHER["hooks"]["PreToolUse"][1]["hooks"][0], HANDLER]
+    edit, bash, ours = new["hooks"]["PreToolUse"]
+    assert [edit, bash] == OTHER["hooks"]["PreToolUse"]
+    assert ours == {"matcher": "Bash|Monitor", "hooks": [HANDLER]}
+
+
+def test_the_matcher_covers_every_tool_whose_input_the_hook_rewrites():
+    from backend.cavr.agent_hook import REWRITE_TOOLS
+    assert set(hooks.MATCHER.split("|")) >= REWRITE_TOOLS
 
 
 def test_install_twice_changes_nothing(tmp_path):
@@ -85,7 +91,22 @@ def test_an_outdated_or_duplicated_handler_of_ours_is_replaced_by_one(tmp_path):
         {"matcher": "*", "hooks": [{"type": "command", "command": '"$CLAUDE_PROJECT_DIR"/.claude/hooks/asent-check.sh'}]}]}})
     install(tmp_path)
     groups = settings(tmp_path)["hooks"]["PreToolUse"]
-    assert groups == [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./audit.sh"}, HANDLER]}]
+    assert groups == [{"matcher": "Bash", "hooks": [{"type": "command", "command": "./audit.sh"}]},
+                      {"matcher": "Bash|Monitor", "hooks": [HANDLER]}]
+
+
+def test_the_first_version_s_exec_form_handler_is_migrated(tmp_path):
+    first = {"type": "command", "command": "sh", "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh"],
+             "timeout": 300, "onFailure": "block"}
+    write_settings(tmp_path, {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [first]}]}})
+    install(tmp_path)
+    assert settings(tmp_path)["hooks"]["PreToolUse"] == [{"matcher": "Bash|Monitor", "hooks": [HANDLER]}]
+
+
+def test_non_ascii_settings_are_kept_as_written(tmp_path):
+    write_settings(tmp_path, json.dumps({"env": {"GREETING": "سلام"}}, indent=2, ensure_ascii=False))
+    result = install(tmp_path)
+    assert "سلام" in (tmp_path / ".claude" / "settings.json").read_text() and "\\u" not in result["diff"]
 
 
 def test_dry_run_writes_nothing(tmp_path):
@@ -135,7 +156,7 @@ def test_a_foreign_file_at_the_script_path_is_refused(tmp_path):
 def test_an_older_script_of_ours_is_updated(tmp_path):
     install(tmp_path)
     script = tmp_path / ".claude" / "hooks" / "asent-check.sh"
-    script.write_text(script_text().replace("asent-check-version: 1", "asent-check-version: 0"))
+    script.write_text(script_text().replace("asent-check-version: 2", "asent-check-version: 1"))
     assert install(tmp_path)["script_change"] == "write" and script.read_text() == script_text()
 
 
@@ -188,7 +209,7 @@ def bare_path(tmp_path):
     """A PATH with only the tools the script needs: no asent, no python."""
     directory = tmp_path / "bare-bin"
     directory.mkdir()
-    for tool in ("sh", "cat", "mktemp", "head", "grep", "tr", "rm"):
+    for tool in ("sh", "cat", "mktemp", "head", "grep", "tr", "rm", "sed"):
         os.symlink(shutil.which(tool), directory / tool)
     return directory
 
@@ -235,6 +256,24 @@ def test_asent_answers_are_passed_through(tmp_path, bare_path):
     assert blocked.returncode == 2 and blocked.stderr.startswith("ASENT CAVR blocked") and "- x==1: REJECTED" in blocked.stderr
 
 
+@pytest.mark.parametrize("command", ["cd app\npip install evil==1", "ls\tpip install evil==1", "ls\r\npip install x",
+                                     "C:\\venv\\Scripts\\pip.exe install x", "pi\\p install x", 'p""ip install x'])
+def test_without_asent_installs_on_a_new_line_after_a_tab_or_in_a_windows_path_are_blocked(tmp_path, bare_path, command):
+    install(tmp_path)
+    result = run_script(tmp_path / ".claude/hooks/asent-check.sh", payload(command), bare_path)
+    assert result.returncode == 2 and INSTALL_HINT in result.stderr, (command, result.stderr)
+
+
+def test_a_real_block_is_passed_through_after_a_warning_line(tmp_path, bare_path):
+    install(tmp_path)
+    fake_asent(bare_path, "cat >/dev/null\necho 'SyntaxWarning: invalid escape sequence' >&2\n"
+                          "echo 'ASENT CAVR blocked this command (fail-closed); nothing was installed.' >&2\n"
+                          "echo '- x==1: REJECTED (advisories / KNOWN_VULNERABILITY)' >&2\nexit 2\n")
+    result = run_script(tmp_path / ".claude/hooks/asent-check.sh", payload("ls"), bare_path)
+    assert result.returncode == 2 and "REJECTED (advisories / KNOWN_VULNERABILITY)" in result.stderr
+    assert INSTALL_HINT not in result.stderr  # the real answer, not the fallback
+
+
 def test_asent_receives_the_hook_input_unchanged(tmp_path, bare_path):
     install(tmp_path)
     seen = tmp_path / "seen.json"
@@ -274,7 +313,7 @@ def test_a_fresh_clone_with_the_committed_files_blocks_installs_without_asent(tm
     origin.commit(cavr_files(), "asent: .asent/ and the Claude Code hook")
     clone = tmp_path / "clone"
     git(tmp_path, "clone", "-q", str(origin.root), str(clone))
-    assert settings(clone)["hooks"]["PreToolUse"] == [{"matcher": "Bash", "hooks": [HANDLER]}]
+    assert settings(clone)["hooks"]["PreToolUse"] == [{"matcher": "Bash|Monitor", "hooks": [HANDLER]}]
     script = clone / ".claude" / "hooks" / "asent-check.sh"
     blocked = run_script(script, payload("pip install pypdf==6.21.4", cwd=str(clone)), bare_path)
     assert blocked.returncode == 2 and INSTALL_HINT in blocked.stderr

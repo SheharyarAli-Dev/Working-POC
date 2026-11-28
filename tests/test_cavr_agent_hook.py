@@ -155,9 +155,26 @@ def test_a_verified_install_that_cannot_be_rewritten_blocks(hook, command):
     assert "plain `pip install name==version`" in err
 
 
-def test_a_verified_install_from_another_tool_blocks(hook):
-    code, _, err = hook.run(f"pip install pypdf=={PIN_VERSION}", tool="Monitor")
-    assert code == 2 and "Monitor tool's input cannot be rewritten" in err
+def test_a_monitor_command_is_rewritten_like_a_bash_one(hook):
+    # docs: with a matcher that includes Monitor "the hook gets the Monitor call's own input, and allow and
+    # updatedInput apply" (agent_hook_install.MATCHER is "Bash|Monitor").
+    output = hook.answer(f"pip install pypdf=={PIN_VERSION}", tool="Monitor")
+    assert output["permissionDecision"] == "ask" and "--require-hashes" in output["updatedInput"]["command"]
+
+
+def test_a_verified_install_from_a_tool_whose_input_cannot_be_rewritten_blocks(hook):
+    code, _, err = hook.run(f"pip install pypdf=={PIN_VERSION}", tool="PowerShell")
+    assert code == 2 and "PowerShell tool's input cannot be rewritten" in err
+
+
+def test_a_redacted_option_value_is_not_carried(hook):
+    code, _, err = hook.run(f"pip install --proxy http://user:secret@proxy:3128 pypdf=={PIN_VERSION}")
+    assert code == 2 and "--proxy" in err and "redacted" in err and "secret" not in err
+
+
+def test_the_allow_context_counts_the_files_of_the_plans(hook):
+    output = hook.answer(f"pip install pypdf=={PIN_VERSION}")
+    assert "exactly the 1 verified file(s)" in output["permissionDecisionReason"]
 
 
 # --- REJECTED / BLOCK / UNRESOLVED: exit 2 with the evidence ---------------------------------------------------
