@@ -17,7 +17,7 @@ import pytest
 
 from backend import cli
 from backend.cavr.agent_hook_install import HANDLER
-from gate_support import GateRepo, cavr_files
+from gate_support import GateRepo, cavr_files, git
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -145,13 +145,16 @@ def run_hook(script, command, cwd, asent_bin, tmp_path):
 
 
 def test_the_committed_script_runs_asent_and_blocks_from_the_base_policy(tmp_path, asent_bin):
-    repo = GateRepo(tmp_path / "repo")
-    assert cli.main(["hook", "install", "claude-code", "--repository", str(repo.root)]) == 0
-    repo.commit(cavr_files(), "asent")
-    script = repo.root / ".claude/hooks/asent-check.sh"
-    blocked = run_hook(script, "cd app && pip install left-pad==1.0 && pytest", repo.root, asent_bin, tmp_path)
+    origin = GateRepo(tmp_path / "origin")
+    assert cli.main(["hook", "install", "claude-code", "--repository", str(origin.root)]) == 0
+    origin.commit(cavr_files(), "asent")
+    clone = tmp_path / "work"
+    git(tmp_path, "clone", "-q", str(origin.root), str(clone))
+    script = clone / ".claude/hooks/asent-check.sh"
+    blocked = run_hook(script, "cd app && pip install left-pad==1.0 && pytest", clone, asent_bin, tmp_path)
     assert blocked.returncode == 2 and blocked.stdout == ""
     assert blocked.stderr.startswith("ASENT CAVR blocked this command")
-    assert ": BLOCK (gate / NOT_ON_ALLOWLIST)" in blocked.stderr and "Policy: .asent/ of refs/heads/main" in blocked.stderr
-    passed = run_hook(script, "git status && pytest -q", repo.root, asent_bin, tmp_path)
+    assert ": BLOCK (gate / NOT_ON_ALLOWLIST)" in blocked.stderr
+    assert "Policy: .asent/ of refs/remotes/origin/main (origin/HEAD)" in blocked.stderr
+    passed = run_hook(script, "git status && pytest -q", clone, asent_bin, tmp_path)
     assert (passed.returncode, passed.stdout, passed.stderr) == (0, "", "")

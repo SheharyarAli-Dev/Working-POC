@@ -195,7 +195,8 @@ def test_redirection_between_the_arguments_is_not_rewritable(cwd):
 
 
 @pytest.mark.parametrize("command", ["cd $DIR && pip install -r r.txt", "cd - && pip install a==1",
-                                     "cd app || echo no; pip install a==1", "pushd app && pip install a==1"])
+                                     "cd app || echo no; pip install a==1", "pushd app && pip install a==1",
+                                     "cd app || return; pip install a==1"])  # outside a function, return does not stop
 def test_unknown_directory_blocks(command, cwd):
     assert one(command, cwd).problem
 
@@ -325,7 +326,6 @@ def test_rewrite_refuses_overlapping_or_missing_spans():
 
 def test_cd_or_exit_keeps_the_directory(cwd):
     for command in ("cd app || exit 1; pip install -r requirements.txt", "cd app || exit\npip install -r requirements.txt",
-                    "cd app || return; pip install -r requirements.txt",
                     "cd app || exit 1 && pip install -r requirements.txt"):  # (cd || exit) && pip: pip runs in app
         install = one(command, cwd)
         assert install.cwd == cwd / "app" and install.problem is None, command
@@ -348,6 +348,13 @@ def test_cd_or_exit_keeps_the_directory(cwd):
     "taskset -c 0 pip install evil==1",
     "xvfb-run pip install evil==1",
     "poetry run sh -c 'pip install evil==1'",
+    "docker compose exec web pip install evil==1",
+    "docker --context ci exec box pip install evil==1",
+    "hatch -e test run pip install evil==1",
+    "pipenv --python 3.11 run pip install evil==1",
+    "pdm -p app run pip install evil==1",
+    "runuser -u app -- pip install evil==1",
+    "script -q /dev/null pip install evil==1",
 ])
 def test_pip_run_through_another_program_is_found_and_not_rewritable(command, cwd):
     install = one(command, cwd)
@@ -358,14 +365,17 @@ def test_pip_run_through_another_program_is_found_and_not_rewritable(command, cw
 @pytest.mark.parametrize("command", ["su -c 'pip install evil==1'", "su root -c 'pip install evil==1'",
                                      "runuser -u app -- sh -c 'pip install evil==1'",
                                      "script -qc 'pip install evil==1' /dev/null",
-                                     "su --command='pip install evil==1'"])
+                                     "su --command='pip install evil==1'", "su --session-command='pip install evil==1'",
+                                     "flock /tmp/lock -c 'pip install evil==1'"])
 def test_a_command_string_given_to_su_or_script_is_read(command, cwd):
     install = one(command, cwd)
     assert install.pip_argv == ["pip", "install", "evil==1"] and install.no_rewrite
 
 
 @pytest.mark.parametrize("command", ["poetry run pytest -q", "docker run img pip list", "conda run -n env python app.py",
-                                     "flock /tmp/lock make", "pipenv run python -m pip --version", "su -c 'ls' root"])
+                                     "flock /tmp/lock make", "pipenv run python -m pip --version", "su -c 'ls' root",
+                                     "poetry run echo pip install requests", "docker run img git commit -m pip",
+                                     "docker run --name pip img ls", "docker compose up -d"])
 def test_runners_without_an_install_pass(command, cwd):
     assert parse_command(command, cwd) == []
 
@@ -387,3 +397,10 @@ def test_a_shell_reading_commands_from_a_pipe_blocks_when_an_installer_is_named(
 
 def test_a_shell_reading_a_pipe_without_an_installer_passes(cwd):
     assert parse_command("echo 'ls -la' | sh", cwd) == []
+
+
+@pytest.mark.parametrize("command", ["poetry run $PIP install x==1", "docker exec box \"$PY\" -m pip install x==1",
+                                     "docker compose logs pip-sync"])
+def test_a_runner_that_names_an_installer_it_cannot_place_blocks(command, cwd):
+    installs = parse_command(command, cwd)
+    assert installs and all(install.problem for install in installs), installs

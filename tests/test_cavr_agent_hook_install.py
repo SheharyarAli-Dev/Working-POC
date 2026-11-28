@@ -156,7 +156,7 @@ def test_a_foreign_file_at_the_script_path_is_refused(tmp_path):
 def test_an_older_script_of_ours_is_updated(tmp_path):
     install(tmp_path)
     script = tmp_path / ".claude" / "hooks" / "asent-check.sh"
-    script.write_text(script_text().replace("asent-check-version: 2", "asent-check-version: 1"))
+    script.write_text(script_text().replace("asent-check-version: 3", "asent-check-version: 1"))
     assert install(tmp_path)["script_change"] == "write" and script.read_text() == script_text()
 
 
@@ -257,7 +257,8 @@ def test_asent_answers_are_passed_through(tmp_path, bare_path):
 
 
 @pytest.mark.parametrize("command", ["cd app\npip install evil==1", "ls\tpip install evil==1", "ls\r\npip install x",
-                                     "C:\\venv\\Scripts\\pip.exe install x", "pi\\p install x", 'p""ip install x'])
+                                     "C:\\venv\\Scripts\\pip.exe install x", "pi\\p install x", 'p""ip install x',
+                                     "python -mpip install x"])
 def test_without_asent_installs_on_a_new_line_after_a_tab_or_in_a_windows_path_are_blocked(tmp_path, bare_path, command):
     install(tmp_path)
     result = run_script(tmp_path / ".claude/hooks/asent-check.sh", payload(command), bare_path)

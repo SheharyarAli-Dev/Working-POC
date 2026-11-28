@@ -28,8 +28,8 @@ How the text is read (POSIX shell rules, the parts an install can hide in):
   commands from a pipe or `-s` (`echo 'pip install x' | sh`) when the command line names an installer.
 - `bash -c STRING`, `sh -c STRING`, `eval ...`, `$(...)`, backticks, `<(...)` and a here-document fed to a shell
   are read again, up to `MAX_DEPTH` levels; installs found there are not rewritable.
-- `cd DIR` (a literal directory) followed by `&&`, `;` or a newline, or by `|| exit` / `|| return` and then one of
-  those, changes the directory of the commands after it. Any other `cd`, `pushd` or `popd` makes it unknown; an
+- `cd DIR` (a literal directory) followed by `&&`, `;` or a newline, or by `|| exit` and then one of those,
+  changes the directory of the commands after it (`|| return` does not stop a command line outside a function). Any other `cd`, `pushd` or `popd` makes it unknown; an
   install after that is blocked.
 - `NAME=value` with an installer variable (`PIP_*`, `UV_*`, ...) in front of an install, or exported earlier in
   the same command, blocks it: such a variable can change the index or the options the install uses.
@@ -77,7 +77,11 @@ RUNNERS = {"poetry": {"run"}, "pipenv": {"run"}, "pdm": {"run"}, "rye": {"run"},
            "tox": {"exec", "run"}, "flock": None, "ionice": None, "chrt": None, "taskset": None, "unshare": None,
            "nsenter": None, "firejail": None, "xvfb-run": None, "dbus-run-session": None, "strace": None,
            "ltrace": None, "catchsegv": None}
-STRING_RUNNERS = {"su", "runuser", "script"}  # run the string given with -c / --command
+RUNNERS.update({"runuser": None, "script": None})  # `runuser -u app -- CMD`, BSD `script -q FILE CMD`
+STRING_RUNNERS = {"su", "runuser", "script", "flock"}  # run the string given with -c / --command / --session-command
+# A runner's command that is one of these is not an install: the scan of its arguments stops there.
+STOP_PROGRAMS = {"echo", "printf", "git", "grep", "cat", "ls", "test", "true", "false", "make", "pytest", "npm",
+                 "node", "tail", "head"}
 
 PIP_GLOBAL_VALUES = {"--log", "--log-file", "--local-log", "--proxy", "--retries", "--timeout", "--exists-action",
                      "--trusted-host", "--cert", "--client-cert", "--cache-dir", "--python", "--keyring-provider",
@@ -402,7 +406,7 @@ class _State:
     cwd: Path | None
     cwd_problem: str | None = None
     tainted: list[str] = field(default_factory=list)  # installer variables set or exported earlier in this command
-    pending_cd: Path | None = None  # `cd DIR ||`: DIR becomes the directory if `exit` / `return` follows
+    pending_cd: Path | None = None  # `cd DIR ||`: DIR becomes the directory if `exit` follows
     parens: int = 0
     braces: int = 0
     keywords: int = 0
@@ -570,7 +574,7 @@ class _Parser:
         if name == "cd" or name in ("pushd", "popd"):
             self._cd(name, args, segment, state)
             return []
-        if name in ("exit", "return"):
+        if name == "exit":
             if state.pending_cd is not None and not state.compound and segment.after in SEQUENCING:
                 state.cwd, state.cwd_problem = state.pending_cd, None
             state.pending_cd = None
@@ -583,18 +587,6 @@ class _Parser:
                     state.tainted.append(variable)
             return []
         key = name.lower().removesuffix(".exe")
-        if key in RUNNERS:
-            subcommands = RUNNERS[key]
-            first = next((arg for arg in args if not arg.text.startswith("-")), None)
-            if subcommands is None or (first is not None and first.literal and first.text in subcommands):
-                for index, word in enumerate(words[1:], start=1):
-                    if word.literal and _installer_program(_basename(word.text)):
-                        found = self._simple(text, words[index:], segment, state, depth,
-                                             reason or f"run through `{key}`", raw)
-                        if found:
-                            return found
-                if subcommands is not None:
-                    return []
         if key in STRING_RUNNERS:
             script = _command_string(args)
             if script is not None:
@@ -602,6 +594,10 @@ class _Parser:
                     return ([self._blocked(key, raw, cwd, f"`{key} -c` runs a computed string")]
                             if mentions_installer(script.text) else [])
                 return self.parse(script.text, cwd, depth + 1, f"inside `{key} -c`")
+        if key in RUNNERS:
+            found = self._runner(key, text, words, segment, state, depth, reason, raw, cwd)
+            if found is not None:
+                return found
 
         tainted = [n for n in env_names if _installer_variable(n)] + state.tainted
         context = _Context(text=text, segment=segment, raw=raw, cwd=cwd, cwd_problem=cwd_problem,
@@ -634,6 +630,51 @@ class _Parser:
                 return [self._blocked(label, raw, cwd, f"{label} is not verified by CAVR (it verifies `pip install "
                                                        "name==version`); use pip, or ask the user to run it")]
         return []
+
+    def _runner(self, key, text, words, segment, state, depth, reason, raw, cwd):
+        """The installs run through runner `key`, [] for none, or None to read the command the normal way.
+
+        The runner's subcommand (`run`, `exec`) may come anywhere after its options (`docker compose exec`,
+        `hatch -e test run`). After it, every word that is an installer program is tried as the start of the command
+        it runs; a computed program that could be an install blocks; a STOP_PROGRAMS word ends the search. A runner
+        line that names an installer the search could not place blocks.
+        """
+        subcommands = RUNNERS[key]
+        start = 1
+        if subcommands is not None:
+            at = next((index for index, word in enumerate(words[1:], start=1)
+                       if word.literal and word.text in subcommands), None)
+            if at is None:
+                if key in HANDLED:
+                    return None  # `poetry add`, `conda install`, ...: their own reading
+                rest = " ".join(word.text for word in words[1:])
+                return [self._blocked(key, raw, cwd, f"`{key}` names a package installer in a form CAVR cannot read")] \
+                    if mentions_installer(rest) else []
+            start = at + 1
+        seen = False
+        for index in range(start, len(words)):
+            word = words[index]
+            if not word.literal:
+                later = [w for w in words[index + 1:] if w.literal]
+                if mentions_installer(word.text) or any(w.text in INSTALL_WORDS for w in later):
+                    return [self._blocked(key, raw, cwd, f"the program run through `{key}` is computed ({word.text}); "
+                                                         "CAVR cannot tell what it runs")]
+                continue
+            program = _basename(word.text)
+            if program in STOP_PROGRAMS:
+                return []
+            if _installer_program(program):
+                seen = True
+                found = self._simple(text, words[index:], segment, state, depth, reason or f"run through `{key}`", raw)
+                if found:
+                    return found
+        if seen:
+            return []
+        if subcommands is None:
+            return None  # `strace -o log make`: nothing of an install; read it as usual
+        rest = " ".join(word.text for word in words[start:])
+        return [self._blocked(key, raw, cwd, f"`{key}` names a package installer in a form CAVR cannot read")] \
+            if mentions_installer(rest) else []
 
     # --- directories ----------------------------------------------------------------------------------------
 
@@ -959,6 +1000,9 @@ def _segments(tokens) -> list[_Segment]:
     return segments
 
 
+HANDLED = {"poetry"} | set(OTHER_INSTALLERS)  # runners with their own reading of other subcommands
+
+
 def _installer_program(name: str) -> bool:
     """True for a program the parser reads as a possible install: pip, python, the installers, a shell."""
     key = name.lower().removesuffix(".exe")
@@ -970,9 +1014,10 @@ def _command_string(args):
     """The string of `-c STRING` / `--command=STRING` / `-qc STRING` among `args`, or None."""
     for index, arg in enumerate(args):
         text = arg.text
-        if text.startswith("--command="):
+        if text.startswith(("--command=", "--session-command=")):
             return _Word(text.partition("=")[2], arg.start, arg.end, arg.literal, arg.subs)
-        if text in ("-c", "--command") or (text.startswith("-") and not text.startswith("--") and text.endswith("c")):
+        if text in ("-c", "--command", "--session-command") or (text.startswith("-") and not text.startswith("--")
+                                                                 and text.endswith("c")):
             return args[index + 1] if index + 1 < len(args) else None
     return None
 

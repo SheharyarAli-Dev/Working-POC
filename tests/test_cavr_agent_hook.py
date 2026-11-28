@@ -24,6 +24,7 @@ from backend.cavr import agent_hook, deep_stage, pip_shim
 from backend.cavr.base_policy import read_base_policy
 from backend.cavr.pypi_client import TransportError, registry_url
 from gate_support import GateRepo, cavr_files, config, git
+from test_cavr_base_policy import LOOSE, commit_in, published
 from test_cavr_deep_stage import Clock, FakeDeep, answer, escalate
 from test_cavr_support import (PIN_SHA256, PIN_VERSION, PYPDF_SHA256, POLICY, RECORDED_6_19_0_NOW, RECORDED_6_21_4, RECORDED_PYPDF_ALL,
                                World, build_wheel, pypdf_project_response, write_osv_cache, write_package_osv_cache)
@@ -253,43 +254,53 @@ def test_extras_bring_their_dependencies_into_the_tree(hook):
 # --- the policy -------------------------------------------------------------------------------------------------
 
 def test_an_unusable_base_policy_blocks_and_downloads_nothing(hook):
-    reader = lambda cwd: {"result": "UNRESOLVED", "rule": "NO_BASE_BRANCH", "reason": "no default branch",
+    reader = lambda cwd: {"result": "UNRESOLVED", "rule": "NO_REMOTE_BASE_BRANCH", "reason": "no remote base branch",
                           "policy": None, "repository": None}
     code, _, err = hook.run(f"pip install pypdf=={PIN_VERSION}", policy_reader=reader)
-    assert code == 2 and "UNRESOLVED (NO_BASE_BRANCH): no default branch" in err
+    assert code == 2 and "UNRESOLVED (NO_REMOTE_BASE_BRANCH): no remote base branch" in err
     assert hook.world.index.calls == []
 
 
-def commit_project(root, policy=None, **extra):
-    repo = GateRepo(root)
-    repo.commit({**cavr_files(policy), **extra}, "base")
-    return repo
-
-
-def test_the_policy_comes_from_the_base_branch_not_the_working_tree(hook, tmp_path):
-    repo = commit_project(tmp_path / "repo")
-    loose = json.loads(json.dumps(POLICY))
-    loose["approved_requirements"].append("left-pad==1.0")
-    (repo.root / ".asent" / "cavr" / "policy.json").write_text(json.dumps(loose))  # uncommitted: not the authority
-    code, _, err = hook.run("pip install left-pad==1.0", cwd=repo.root, policy_reader=None)
+def test_the_policy_comes_from_the_remote_base_not_the_working_tree(hook, tmp_path):
+    origin, clone = published(tmp_path)
+    (clone / ".asent" / "cavr" / "policy.json").write_text(json.dumps(LOOSE))  # uncommitted: not the authority
+    code, _, err = hook.run("pip install left-pad==1.0", cwd=clone, policy_reader=None)
     assert code == 2 and ": BLOCK (gate / NOT_ON_ALLOWLIST)" in err
-    assert f"Policy: .asent/ of refs/heads/main (branch main) at {git(repo.root, 'rev-parse', 'HEAD')[:12]}" in err
+    assert (f"Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at "
+            f"{git(origin.root, 'rev-parse', 'HEAD')[:12]}") in err
+
+
+def test_an_agent_commit_on_local_main_approving_a_package_is_still_blocked(hook, tmp_path):
+    origin, clone = published(tmp_path)
+    assert git(clone, "branch", "--show-current") == "main"
+    commit_in(clone, {".asent/cavr/policy.json": json.dumps(LOOSE)}, "approve left-pad")  # what an agent can do
+    code, out, err = hook.run("pip install left-pad==1.0", cwd=clone, policy_reader=None)
+    assert (code, out) == (2, "") and ": BLOCK (gate / NOT_ON_ALLOWLIST)" in err
+    assert f"refs/remotes/origin/main (origin/HEAD) at {git(origin.root, 'rev-parse', 'HEAD')[:12]}" in err
+    assert hook.world.index.downloads() == []
+
+
+def test_without_a_remote_base_branch_the_install_is_blocked(hook, tmp_path):
+    repo = GateRepo(tmp_path / "local-only")
+    repo.commit({**cavr_files(LOOSE)}, "base")  # local main approves left-pad; there is no remote
+    code, _, err = hook.run("pip install left-pad==1.0", cwd=repo.root, policy_reader=None)
+    assert code == 2 and "UNRESOLVED (NO_REMOTE_BASE_BRANCH): no remote base branch; fetch or set origin/HEAD" in err
+    assert hook.world.index.calls == []
 
 
 def test_verified_with_the_real_base_policy(hook, tmp_path):
-    repo = commit_project(tmp_path / "repo")
+    _, clone = published(tmp_path)
     write_osv_cache(hook.world.osv_dir, "pypdf", PIN_VERSION, RECORDED_6_21_4)
-    output = hook.answer(f"pip install pypdf=={PIN_VERSION}", cwd=repo.root, policy_reader=None)
+    output = hook.answer(f"pip install pypdf=={PIN_VERSION}", cwd=clone, policy_reader=None)
     assert output["permissionDecision"] == "ask"
 
 
 def test_a_starter_base_config_blocks(hook, tmp_path):
-    repo = GateRepo(tmp_path / "repo")
     files = cavr_files()
     starter = json.loads(files[".asent/config.json"])
     starter["_starter"] = True
-    repo.commit({**files, ".asent/config.json": json.dumps(starter)})
-    code, _, err = hook.run(f"pip install pypdf=={PIN_VERSION}", cwd=repo.root, policy_reader=None)
+    _, clone = published(tmp_path, {**files, ".asent/config.json": json.dumps(starter)})
+    code, _, err = hook.run(f"pip install pypdf=={PIN_VERSION}", cwd=clone, policy_reader=None)
     assert code == 2 and "ASENT_CONFIG_INVALID" in err and "ASENT_CONFIG_STARTER" in err
 
 
