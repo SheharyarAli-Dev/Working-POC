@@ -1,5 +1,7 @@
 // src/report.ts on real `asent gate --json` reports (test/fixtures/reports), and on broken input.
 import * as assert from "assert";
+import * as fs from "fs";
+import * as path from "path";
 import { parseReport, fromJson, ReportError, GateReport } from "../../src/report";
 import { fixtureJson, fixtureText, hasFixture } from "./fixtures";
 
@@ -150,11 +152,12 @@ describe("CAVR repair proposal (backend/cavr/repair_proposal.py) in the key evid
     return card(fromJson(raw), "CAVR").evidence;
   };
 
-  it("a proposed pin is shown with its re-check and as not applied, right after its package", () => {
+  it("a proposed pin is shown with its re-check and as not applied, after its package and the package's reason", () => {
     const evidence = withRepair({ result: "PROPOSED", rule: "REPAIR_PROPOSED", pin: { requirement: "pypdf==6.21.4", recheck: { status: "VERIFIED" } }, removal: null });
     const at = evidence.findIndex((line) => line.startsWith("pypdf==6.19.0: REJECTED"));
     assert.ok(at >= 0, evidence.join("\n"));
-    assert.strictEqual(evidence[at + 1], "repair: proposes pin pypdf==6.21.4 (re-check VERIFIED); not applied");
+    assert.ok(evidence[at + 1].startsWith("reason: "), evidence[at + 1]);
+    assert.strictEqual(evidence[at + 2], "repair: proposes pin pypdf==6.21.4 (re-check VERIFIED); not applied");
   });
 
   it("a removal, and no repair found, are shown as they are", () => {
@@ -165,6 +168,66 @@ describe("CAVR repair proposal (backend/cavr/repair_proposal.py) in the key evid
 
   it("a package without a block gets no repair line", () => {
     assert.ok(!withRepair(null).some((line) => line.startsWith("repair:")));
+  });
+});
+
+describe("CAVR deep line, cause and reason in the key evidence", () => {
+  // Real deep results: backend/cavr/recorded/m2-demo-runs.json holds 14 sandbox runs recorded with Docker, each with
+  // the package's deep result and the `deep_line` that `asent report` printed for it. The report row is built the
+  // way backend/cavr/gate_adapter.py:_deep_row builds it; the panel must show the same text as `asent report`.
+  const recorded = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "..", "..", "backend", "cavr", "recorded",
+    "m2-demo-runs.json"), "utf8"));
+  const DEEP_EVIDENCE = ["image_id", "trace_sha256", "trace_lines", "trace_check", "run_rule", "decisive_run", "key_events",
+    "escalation_reasons", "claim", "not_exercised", "runs", "triggers", "residual", "unexplored_guards", "drives", "loop",
+    "causal", "causal_graph"];
+  const reportRow = (deep: any) => {
+    const row: any = { status: deep.status, rule: deep.rule, reason: deep.reason, elapsed_seconds: deep.elapsed_seconds };
+    for (const key of DEEP_EVIDENCE) row[key] = (deep.evidence || {})[key] ?? null;
+    row.baseline_sha256 = ((deep.evidence || {}).baseline || {}).sha256 ?? null;
+    return row;
+  };
+  const evidenceWith = (change: (pkg: any, details: any) => void) => {
+    const raw = fixtureJson("reports", "accept.json");
+    const record = raw.assurance.evidence.find((e: any) => e.evidence_id === raw.modules.CAVR.evidence_id);
+    change(record.details.pipeline[0].packages[0], record.details);
+    return card(fromJson(raw), "CAVR").evidence;
+  };
+
+  for (const [name, run] of Object.entries<any>(recorded.runs)) {
+    it(`recorded run ${name}: the deep line is the one asent report printed`, () => {
+      const pkg = run.verdict.packages[0];
+      const evidence = evidenceWith((row) => Object.assign(row, {
+        name: pkg.package, version: pkg.version, status: pkg.status, reason: pkg.reason, deep: reportRow(pkg.evidence.deep),
+      }));
+      assert.ok(evidence.includes(run.deep_line.replace(/^CAVR /, "")), `${run.deep_line}\n---\n${evidence.join("\n")}`);
+    });
+  }
+
+  it("a rejected package shows its reason, its deep line with the cause, then the repair, in that order", () => {
+    const run = recorded.runs.env_ci;
+    const pkg = run.verdict.packages[0];
+    const evidence = evidenceWith((row) => Object.assign(row, {
+      name: "demo", version: "1.0", status: "REJECTED", reason: pkg.reason, deep: reportRow(pkg.evidence.deep),
+      repair: { result: "NO_REPAIR_FOUND", rule: "NOT_REPAIRABLE", reason: "deep rejection" },
+    }));
+    const at = evidence.indexOf("demo==1.0: REJECTED, sha256 7e5d6e730e7d");
+    assert.ok(at >= 0, evidence.join("\n"));
+    assert.strictEqual(evidence[at + 1], `reason: ${pkg.reason.replace(/\s+/g, " ").trim()}`);
+    assert.ok(evidence[at + 2].startsWith("deep: demo==1.0 REJECTED DEEP_CONTRACT_VIOLATION") && evidence[at + 2].endsWith("caused by CI=true"));
+    assert.strictEqual(evidence[at + 3], "repair: no repair found (NOT_REPAIRABLE: deep rejection)");
+  });
+
+  it("an escalated package without a deep result says why the deep stage did not run", () => {
+    const evidence = evidenceWith((row, details) => {
+      Object.assign(row, { status: "UNRESOLVED", reason: "sink reachable", escalation: "deep analysis required (M2)", deep: null });
+      details.deep_stage = { enabled: false, rule: "IMAGE_MISSING", reason: "deep stage off: image asent-sandbox:local not found" };
+    });
+    assert.ok(evidence.includes("deep: not run (deep stage off: image asent-sandbox:local not found)"), evidence.join("\n"));
+  });
+
+  it("a verified package without deep data gets no reason or deep line", () => {
+    const evidence = evidenceWith(() => undefined);
+    assert.ok(!evidence.some((line) => line.startsWith("reason:") || line.startsWith("deep:")), evidence.join("\n"));
   });
 });
 
