@@ -417,3 +417,12 @@ def test_module_runs_as_a_program_and_fails_closed(tmp_path):
     assert done.returncode == 2, done.stderr
     assert "CAVR verdict: UNRESOLVED" in done.stdout and "POLICY_MISSING" in done.stdout
     assert "install: refused" in done.stdout
+
+
+def test_the_real_runner_ignores_every_pip_configuration_file(monkeypatch):
+    """`--isolated` still reads site and global configuration; `[install] requirement` there would install more."""
+    seen = {}
+    monkeypatch.setenv("PIP_CONFIG_FILE", "/somewhere/pip.conf")
+    monkeypatch.setattr(subprocess, "call", lambda command, env=None: seen.update(command=command, env=env) or 0)
+    assert pip_shim.run_pip(["python", "-m", "pip"]) == 0
+    assert seen["env"]["PIP_CONFIG_FILE"] == os.devnull and "PATH" in seen["env"]

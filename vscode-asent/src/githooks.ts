@@ -2,7 +2,7 @@
 // .githooks/pre-commit. It decides nothing: asent never overrides an existing hooks path, and the extension only says
 // what asent did. No vscode import, so it is unit-tested in plain Node.
 
-const STATES = ["set", "already", "connected", "kept-existing", "opted-out", "not-ours"];
+const STATES = ["set", "already", "connected", "kept-existing", "other-hooks", "opted-out", "not-ours", "not-executable"];
 
 export interface GitHooks {
   state: string;
@@ -31,6 +31,13 @@ export function gitHooksNotice(result: GitHooks): Notice | null {
   if (result.state === "set") {
     return { text: "ASENT: commits in this repository now run the CAVR check of staged dependency files (core.hooksPath = .githooks).",
       undo: "Undo", details: [] };
+  }
+  if (result.state === "not-executable") {
+    return {
+      text: "ASENT: the committed git hook is not executable, so git ignores it and commits are not checked.",
+      undo: "Don't show again",
+      details: ["git ignores .githooks/pre-commit because it is not executable. Run `asent git-hooks install`, then commit the mode."],
+    };
   }
   if (result.state === "kept-existing") {
     return {

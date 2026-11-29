@@ -9,7 +9,7 @@ import * as path from "path";
 import { readGitHooks, gitHooksNotice } from "./githooks";
 import { runAsent, startDashboard, resolveAsent, AsentNotFound, AsentOutputError, AsentCancelled, Dashboard, RunResult } from "./cli";
 import { gateArgs, reportArgs, initArgs, doctorArgs, dashboardArgs, checkArgs, gitHooksArgs, gitHooksUndoArgs, reportFile } from "./args";
-import { CheckScheduler, CheckReport, CHECK_DELAY_MS, isDependencyFile, readCheck, checkProblems, failureProblem, Problem } from "./check";
+import { CheckScheduler, CheckReport, CHECK_DELAY_MS, configuredFiles, isDependencyFile, readCheck, checkProblems, failureProblem, Problem } from "./check";
 import { fromJson, GateReport, ReportError, Decision } from "./report";
 import { readDoctor, doctorLines, notFoundLines, dockerMissing, DoctorError } from "./doctor";
 import { locate } from "./diagnostics";
@@ -225,7 +225,8 @@ function checkOnSave(): vscode.Disposable[] {
     vscode.workspace.onDidSaveTextDocument((document) => {
       const folder = vscode.workspace.getWorkspaceFolder(document.uri);
       if (!vscode.workspace.isTrusted || !folder || document.uri.scheme !== "file") return;
-      if (isDependencyFile(path.relative(folder.uri.fsPath, document.uri.fsPath))) scheduler.saved(document.uri.fsPath);
+      const relative = path.relative(folder.uri.fsPath, document.uri.fsPath);
+      if (isDependencyFile(relative, configuredFiles(configText(folder.uri.fsPath)))) scheduler.saved(document.uri.fsPath);
     }),
     vscode.workspace.onDidDeleteFiles((event) => {
       for (const uri of event.files) {
@@ -234,6 +235,14 @@ function checkOnSave(): vscode.Disposable[] {
       }
     }),
   ];
+}
+
+function configText(folder: string): string {
+  try {
+    return fs.readFileSync(path.join(folder, ".asent", "config.json"), "utf8");
+  } catch {
+    return "";
+  }
 }
 
 function setCavrProblems(file: string, found: Problem[]): void {

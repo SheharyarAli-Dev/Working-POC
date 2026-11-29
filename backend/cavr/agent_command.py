@@ -24,6 +24,8 @@ How the text is read (POSIX shell rules, the parts an install can hide in):
 - Programs that run another program (`poetry run`, `conda run`, `docker exec`, `flock`, `ionice`, ... in
   `RUNNERS`) are searched for an installer program among their arguments; an install found there is not
   rewritable. `su -c`, `runuser -c` and `script -c` strings are read again.
+- An installer's subcommand passes only when it is known to install nothing (`PIP_HARMLESS`, `UV_HARMLESS`, ...); one
+  this module does not know is blocked, and so is a watched pip subcommand after an option it does not know.
 - A computed subcommand or module (`pip $SUB`, `python -m $M install`) blocks, and so does a shell that reads its
   commands from a pipe or `-s` (`echo 'pip install x' | sh`) when the command line names an installer.
 - `bash -c STRING`, `sh -c STRING`, `eval ...`, `$(...)`, backticks, `<(...)` and a here-document fed to a shell
@@ -85,23 +87,35 @@ STOP_PROGRAMS = {"echo", "printf", "git", "grep", "cat", "ls", "test", "true", "
 
 PIP_GLOBAL_VALUES = {"--log", "--log-file", "--local-log", "--proxy", "--retries", "--timeout", "--exists-action",
                      "--trusted-host", "--cert", "--client-cert", "--cache-dir", "--python", "--keyring-provider",
-                     "--use-feature", "--use-deprecated"}
+                     "--use-feature", "--use-deprecated", "--resume-retries", "--default-timeout"}
+PIP_GLOBAL_FLAGS = {"--help", "--debug", "--isolated", "--require-virtualenv", "--require-venv", "--verbose", "--version", "--quiet",
+                    "--no-input", "--no-cache-dir", "--disable-pip-version-check", "--no-color", "--no-python-version-warning"}
+PIP_SHORT_FLAGS = re.compile(r"-[hvVq]+")
+# Subcommands known to install nothing. Anything else (also one this list does not know yet) is not passed.
+PIP_HARMLESS = {"uninstall", "freeze", "inspect", "list", "show", "check", "config", "search", "cache", "index", "hash",
+                "completion", "debug", "help"}
+UNKNOWN_SUBCOMMAND = "is not a subcommand CAVR knows"
 PIP_UNVERIFIED = {"download": "it can run a package's build code", "wheel": "it can run a package's build code",
                   "lock": "it resolves and can run a package's build code"}
-UV_BLOCKED = {"add", "sync", "run", "tool", "lock", "build", "publish"}
+UV_HARMLESS = {"cache", "python", "help", "init", "auth"}
+UV_FROZEN_HARMLESS = {"export", "tree"}  # these lock first (which can run build code) unless --frozen is given
+UV_PIP_HARMLESS = {"list", "show", "freeze", "check", "tree", "uninstall", "help"}
 PIPX_FLAGS = {"--force", "-f", "--include-deps", "--quiet", "-q", "--verbose", "-v", "--global",
               "--system-site-packages", "--fetch-missing-python", "--include-apps"}
 PIPX_VALUES = {"--suffix", "--python"}
-PIPX_BLOCKED = {"run", "upgrade", "upgrade-all", "upgrade-shared", "reinstall", "reinstall-all", "install-all", "runpip"}
+PIPX_HARMLESS = {"list", "uninstall", "uninstall-all", "uninject", "ensurepath", "environment", "completions", "pin", "unpin", "help"}
 POETRY_GLOBAL_FLAGS = {"-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-n", "--no-interaction", "--ansi",
                        "--no-ansi", "--no-plugins", "--no-cache"}
 POETRY_ADD_FLAGS = {"-D", "--dev", "--optional", "--allow-prereleases", "--dry-run", "--lock"} | POETRY_GLOBAL_FLAGS
 POETRY_ADD_VALUES = {"-G", "--group", "-E", "--extras", "--python", "--platform", "--markers"}
-POETRY_BLOCKED = {"install", "sync", "update", "lock", "self"}
-OTHER_INSTALLERS = {  # program -> subcommands that install (None: every use)
-    "conda": {"install", "create", "update", "upgrade", "env"}, "mamba": {"install", "create", "update", "upgrade", "env"},
-    "micromamba": {"install", "create", "update", "upgrade", "env"}, "pipenv": {"install", "sync", "update", "upgrade", "lock"},
-    "pdm": {"add", "install", "sync", "update", "lock"}, "rye": {"add", "sync", "install"},
+POETRY_HARMLESS = {"about", "cache", "check", "config", "debug", "env", "export", "help", "init", "list", "new", "run", "search",
+                   "shell", "show", "source", "version"}
+OTHER_INSTALLERS = {  # program -> subcommands known to install nothing (None: every use is blocked)
+    **{name: {"list", "info", "search", "config", "activate", "deactivate", "clean", "doctor", "compare", "notices", "init",
+              "shell", "run", "help"} for name in ("conda", "mamba", "micromamba")},
+    "pipenv": {"graph", "check", "audit", "scripts", "shell", "run", "verify", "requirements", "activate", "open"},
+    "pdm": {"list", "show", "info", "search", "config", "run", "outdated", "venv", "cache", "completion", "init", "export"},
+    "rye": {"list", "show", "config", "run", "version", "init"},
     "easy_install": None, "pip-sync": None, "uvx": None,
 }
 EXACT_VERSION = re.compile(r"\d+(\.\d+)*([a-zA-Z0-9.+!-]*)")
@@ -625,7 +639,7 @@ class _Parser:
             sub = sub_word.text if sub_word is not None else None
             if sub_word is not None and not sub_word.literal:
                 return [self._blocked(key, raw, cwd, f"the {key} subcommand is computed; CAVR cannot tell what it does")]
-            if subcommands is None or sub in subcommands:
+            if subcommands is None or (sub is not None and sub not in subcommands):
                 label = key if subcommands is None else f"{key} {sub}"
                 return [self._blocked(label, raw, cwd, f"{label} is not verified by CAVR (it verifies `pip install "
                                                        "name==version`); use pip, or ask the user to run it")]
@@ -651,7 +665,7 @@ class _Parser:
                 return [self._blocked(key, raw, cwd, f"`{key}` names a package installer in a form CAVR cannot read")] \
                     if mentions_installer(rest) else []
             start = at + 1
-        seen = False
+        seen, blocked = False, []
         for index in range(start, len(words)):
             word = words[index]
             if not word.literal:
@@ -662,14 +676,17 @@ class _Parser:
                 continue
             program = _basename(word.text)
             if program in STOP_PROGRAMS:
-                return []
+                return blocked
             if _installer_program(program):
                 seen = True
                 found = self._simple(text, words[index:], segment, state, depth, reason or f"run through `{key}`", raw)
-                if found:
+                if found and all(install.problem is None for install in found):
                     return found
+                # The word may not be the program at all (`flock /tmp/pip pip install`, `docker run --name pip img ls`).
+                watched = any(w.literal and w.text in ("install", *PIP_UNVERIFIED) for w in words[index + 1:])
+                blocked = blocked or [i for i in found if watched or not i.problem.endswith(UNKNOWN_SUBCOMMAND)]
         if seen:
-            return []
+            return blocked
         if subcommands is None:
             return None  # `strace -o log make`: nothing of an install; read it as usual
         rest = " ".join(word.text for word in words[start:])
@@ -741,41 +758,56 @@ class _Parser:
         return found
 
     def _pip(self, args, context, program_end, tool="pip"):
-        position = self._subcommand_position(args)
+        position, unknown = self._subcommand_position(args)
+        watched = next((arg.text for arg in args if arg.literal and arg.text in ("install", *PIP_UNVERIFIED)), None)
+        if unknown is not None:
+            # An option this parser does not know may take the next word as its value: what comes after is a guess.
+            if watched is None:
+                return []
+            return [self._blocked(tool, context.raw, context.cwd, f"`{tool} {watched}` comes after the option {unknown}, which "
+                                                                  "CAVR does not know; put options after the subcommand")]
         if position is not None and not args[position].literal:
             return [self._blocked(tool, context.raw, context.cwd, f"the {tool} subcommand is computed "
                                                                   f"({args[position].text}); CAVR cannot tell what it does")]
+        sub = args[position].text if position is not None else None
+        if sub is None or sub in PIP_HARMLESS:
+            return []
         if not all(arg.literal for arg in args):
             computed = next(arg.text for arg in args if not arg.literal)
-            if self._subcommand(args) not in (None, "install", *PIP_UNVERIFIED) and not mentions_installer(computed):
-                return []
             return [self._blocked(tool, context.raw, context.cwd, f"an argument is computed ({computed}); "
                                                                   "CAVR cannot know what would be installed")]
-        sub = self._subcommand(args)
         if sub in PIP_UNVERIFIED:
             return [self._blocked(tool, context.raw, context.cwd, f"`{tool} {sub}` is not verified by CAVR: "
                                                                   f"{PIP_UNVERIFIED[sub]}")]
         if sub != "install":
-            return []
+            return [self._blocked(tool, context.raw, context.cwd, f"`{tool} {sub}` {UNKNOWN_SUBCOMMAND}")]
         return [self._install(tool, ["pip", *(arg.text for arg in args)], context, program_end,
                               args[-1].end if args else program_end)]
 
     @staticmethod
     def _subcommand_position(args):
+        """(position of the subcommand or None, the first option this parser does not know or None)."""
         position = 0
         while position < len(args) and args[position].text.startswith("-"):
             option = args[position].text
-            position += 2 if option in PIP_GLOBAL_VALUES else 1
-        return position if position < len(args) else None
-
-    def _subcommand(self, args):
-        position = self._subcommand_position(args)
-        return args[position].text if position is not None else None
+            name, equals, _ = option.partition("=")
+            if name in PIP_GLOBAL_VALUES:
+                position += 1 if equals else 2
+            elif not equals and (option in PIP_GLOBAL_FLAGS or PIP_SHORT_FLAGS.fullmatch(option)):
+                position += 1
+            else:
+                return None, option
+        return (position if position < len(args) else None), None
 
     def _python(self, args, context):
         position = 0
         while position < len(args):
             option = args[position].text
+            if option == "--check-hash-based-pycs":
+                position += 2
+                continue
+            if option.startswith("--") and any(arg.text.startswith("-m") for arg in args) and mentions_installer(context.raw):
+                return [self._blocked("python", context.raw, context.cwd, f"the option {option} before -m is not known to CAVR")]
             if not option.startswith("-") or option == "-" or option.startswith("--"):
                 return []  # a script, stdin, or --version / --help
             letters = option[1:]
@@ -819,7 +851,7 @@ class _Parser:
             return [self._blocked("uv", context.raw, context.cwd, "the uv subcommand is computed; CAVR cannot tell "
                                                                   "what it does")]
         if args[0].text.startswith("-"):
-            if any(arg.text in ("pip", *UV_BLOCKED) for arg in args):
+            if any(not arg.text.startswith("-") for arg in args):
                 return [self._blocked("uv", context.raw, context.cwd, "uv options before the subcommand are not "
                                                                       "supported by CAVR")]
             return []
@@ -831,25 +863,31 @@ class _Parser:
                 for install in found:
                     install.no_rewrite = install.no_rewrite or NOT_REWRITABLE_TOOL.format(tool="uv pip")
                 return found
-            if pip_sub == "sync":
-                return [self._blocked("uv pip sync", context.raw, context.cwd, "`uv pip sync` is not verified by CAVR")]
+            if pip_sub is None or pip_sub in UV_PIP_HARMLESS:
+                return []
+            return [self._blocked(f"uv pip {pip_sub}", context.raw, context.cwd, f"`uv pip {pip_sub}` is not verified by CAVR")]
+        options = {arg.text for arg in args[1:]}
+        if sub in UV_HARMLESS or (sub in UV_FROZEN_HARMLESS and "--frozen" in options) or (sub == "venv" and "--seed" not in options) \
+                or (sub == "version" and len(args) == 1):
             return []
-        if sub in UV_BLOCKED or (sub == "venv" and any(arg.text == "--seed" for arg in args)):
-            return [self._blocked(f"uv {sub}", context.raw, context.cwd,
-                                  f"`uv {sub}` installs from uv's own resolution or lockfile, which CAVR does not "
-                                  "verify; use `pip install name==version`, or ask the user")]
-        return []
+        return [self._blocked(f"uv {sub}", context.raw, context.cwd,
+                              f"`uv {sub}` can install from uv's own resolution or lockfile, which CAVR does not "
+                              "verify; use `pip install name==version`, or ask the user")]
 
     def _pipx(self, args, context):
-        if not args or args[0].text.startswith("-"):
+        if not args:
             return []
         if not args[0].literal:
             return [self._blocked("pipx", context.raw, context.cwd, "the pipx subcommand is computed")]
-        sub = args[0].text
-        if sub in PIPX_BLOCKED:
-            return [self._blocked(f"pipx {sub}", context.raw, context.cwd, f"`pipx {sub}` is not verified by CAVR")]
-        if sub not in ("install", "inject"):
+        if args[0].text.startswith("-"):
+            if any(not arg.text.startswith("-") for arg in args):
+                return [self._blocked("pipx", context.raw, context.cwd, "pipx options before the subcommand are not supported by CAVR")]
             return []
+        sub = args[0].text
+        if sub in PIPX_HARMLESS:
+            return []
+        if sub not in ("install", "inject"):
+            return [self._blocked(f"pipx {sub}", context.raw, context.cwd, f"`pipx {sub}` is not verified by CAVR")]
         if not all(arg.literal for arg in args):
             return [self._blocked("pipx", context.raw, context.cwd, "an argument is computed")]
         pip_argv, specs, position = ["pip", "install"], [], 1
@@ -899,12 +937,12 @@ class _Parser:
         if not args[position].literal:
             return [self._blocked("poetry", context.raw, context.cwd, "the poetry subcommand is computed")]
         sub = args[position].text
-        if sub in POETRY_BLOCKED:
-            return [self._blocked(f"poetry {sub}", context.raw, context.cwd,
-                                  f"`poetry {sub}` installs from Poetry's own resolution or lockfile, which CAVR does "
-                                  "not verify; ask the user to run it")]
-        if sub != "add":
+        if sub in POETRY_HARMLESS:
             return []
+        if sub != "add":
+            return [self._blocked(f"poetry {sub}", context.raw, context.cwd,
+                                  f"`poetry {sub}` can install from Poetry's own resolution or lockfile, which CAVR does "
+                                  "not verify; ask the user to run it")]
         rest = args[position + 1:]
         if not all(arg.literal for arg in rest):
             return [self._blocked("poetry", context.raw, context.cwd, "an argument is computed")]

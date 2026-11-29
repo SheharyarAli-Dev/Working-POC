@@ -65,7 +65,7 @@ def only(report):
     ("requirements/base.txt", "requirements"), ("pyproject.toml", "pyproject"), ("svc/pyproject.toml", "pyproject"),
     ("dependencies.lock.json", "lockfile"), ("poetry.lock", "unsupported"), ("uv.lock", "unsupported"),
     ("setup.py", "unsupported"), ("Pipfile.lock", "unsupported"), ("svc/poetry.lock", "unsupported"),
-    ("app/main.py", None), ("docs/requirements.md", None), ("svc/dependencies.lock.json", None), ("README.txt", None),
+    ("dev-requirements.txt", "requirements"), ("app/main.py", None), ("docs/requirements.md", None), ("svc/dependencies.lock.json", None), ("README.txt", None),
 ])
 def test_dependency_kind(name, kind):
     assert dependency_kind(name) == kind
@@ -177,6 +177,11 @@ BASE_PYPROJECT = '[project]\nname = "x"\ndependencies = ["pypdf==6.21.4"]\n\n[to
     BASE_PYPROJECT + '\n[tool.hatch.envs.default]\ndependencies = ["x"]\n',
     BASE_PYPROJECT + '\n[tool.pdm.dev-dependencies]\nx = ["y"]\n',
     BASE_PYPROJECT.replace('name = "x"', 'name = "x"\ndynamic = ["dependencies"]'),
+    BASE_PYPROJECT + '\n[tool.rye]\ndev-dependencies = ["x"]\n',
+    BASE_PYPROJECT + '\n[tool.pixi.dependencies]\nx = "1"\n',
+    BASE_PYPROJECT + '\n[tool.hatch.build.hooks.vcs]\ndependencies = ["x"]\n',
+    BASE_PYPROJECT + '\n[tool.brand-new-installer]\npackages = ["x"]\n',
+    BASE_PYPROJECT + '\n[brand-new-table]\nx = 1\n',
     "not toml [",
 ])
 def test_a_changed_pyproject_dependency_table_is_unresolved(tmp_path, new):
@@ -189,7 +194,8 @@ def test_a_changed_pyproject_dependency_table_is_unresolved(tmp_path, new):
 
 def test_a_pyproject_change_outside_the_dependency_tables_is_nothing(tmp_path):
     project = Check(tmp_path, files={"pyproject.toml": BASE_PYPROJECT})
-    project.write("pyproject.toml", BASE_PYPROJECT.replace("100", "120") + '\n[tool.pytest.ini_options]\naddopts = "-q"\n')
+    project.write("pyproject.toml", BASE_PYPROJECT.replace("100", "120") + '\n[tool.pytest.ini_options]\naddopts = "-q"\n'
+                  '\n[tool.mypy]\nstrict = true\n\n[tool.coverage.run]\nbranch = true\n')
     report = project.run()
     assert (report["status"], only(report)["rule"]) == ("VERIFIED", "NO_DEPENDENCY_CHANGE")
 
@@ -324,8 +330,25 @@ def test_passwords_in_urls_are_not_reported(project):
 
 # --- the command ---------------------------------------------------------------------------------------------------
 
-def run_cli(cwd, *argv, tmp_path):
-    env = {**os.environ, "PYTHONPATH": str(REPO), "ASENT_DATA": str(tmp_path / "asent-data"), "HOME": str(tmp_path)}
+def write_settings_module(asent: Path, tmp_path: Path, world) -> None:
+    """Make the stand-in `asent` run the real CLI with the recorded index and advisories of `world` (nothing else changes)."""
+    import pickle
+    (tmp_path / "routes.pickle").write_bytes(pickle.dumps(world.index.routes))
+    program = tmp_path / "asent_with_recorded_index.py"
+    program.write_text(
+        "import pickle, sys\n"
+        f"sys.path[:0] = [{str(REPO)!r}, {str(REPO / 'tests')!r}]\n"
+        "from backend.cavr import local_run\nfrom test_cavr_support import FakeIndex\n"
+        "index = FakeIndex()\n"
+        f"index.routes = pickle.load(open({str(tmp_path / 'routes.pickle')!r}, 'rb'))\n"
+        f"local_run.SETTINGS.update(transport=index, advisory_cache_dir={str(world.osv_dir)!r}, live_advisories=False, store=None,\n"
+        f"                          deep=None, data_dir={str(tmp_path / 'data')!r}, quarantine_dir={str(tmp_path / 'quarantine')!r})\n"
+        "from backend import cli\nraise SystemExit(cli.main(sys.argv[1:]))\n")
+    asent.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{program}" "$@"\n')
+
+
+def run_cli(cwd, *argv, tmp_path, **extra):
+    env = {**os.environ, **extra, "PYTHONPATH": str(REPO), "ASENT_DATA": str(tmp_path / "asent-data"), "HOME": str(tmp_path)}
     return subprocess.run([sys.executable, "-m", "backend.cli", "check", *argv], cwd=cwd, env=env, capture_output=True,
                           text=True, timeout=120)
 
@@ -357,3 +380,104 @@ def test_cli_staged_and_files_cannot_be_mixed_up(project, capsys, monkeypatch):
     project.write("requirements.txt", "left-pad==1.0\n")
     assert cli.main(["check", "requirements.txt", "--staged", "--json"]) == 0  # the file is changed but not staged
     assert json.loads(capsys.readouterr().out)["files"] == []
+
+
+# --- review of PR 2 --------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("name", ["requirements-prd.txt", "x/pyproject.toml", "svc/requirements.txt"])
+def test_a_file_that_does_not_exist_is_never_verified(project, name, staged):
+    report = project.run(name, staged=staged)
+    assert (report["status"], report["exit_code"]) == ("UNRESOLVED", 2) and "no such file" in report["reasons"][0]
+
+
+def test_a_missing_lockfile_is_never_verified(project):
+    assert project.run("dependencies.lock.json")["status"] == "UNRESOLVED"
+
+
+def configured(tmp_path, *names):
+    files = cavr_files(requirements="# none\n")
+    document = json.loads(files[".asent/config.json"])
+    document["modules"]["CAVR"]["requirements_files"] = ["requirements.txt", *names]
+    return Check(tmp_path, files={".asent/config.json": json.dumps(document), **{name: "# none\n" for name in names}})
+
+
+@pytest.mark.parametrize("name", ["deps/prod.txt", "pins.in"])
+def test_the_configured_requirements_files_are_checked_whatever_their_name(tmp_path, name):
+    project = configured(tmp_path, name)
+    project.write(name, "left-pad==1.0\n")
+    report = project.run()
+    assert (only(report)["file"], only(report)["kind"], report["status"]) == (name, "requirements", "BLOCK")
+    assert project.run(name)["status"] == "BLOCK"
+    git(project.clone, "add", "-A")
+    assert project.run(staged=True)["status"] == "BLOCK"
+
+
+@pytest.mark.parametrize("text", [b"\xef\xbb\xbfleft-pad==1.0\r\n", b"# c\r\nleft-pad==1.0\r\n", b"left-pad==1.0"])
+def test_bom_crlf_and_a_missing_last_newline(project, text):
+    (project.clone / "requirements.txt").write_bytes(text)
+    (row,) = only(project.run())["rows"]
+    assert (row["package"], row["status"]) == ("left-pad", "BLOCK")
+
+
+def test_bytes_that_are_not_text_are_unresolved(project):
+    (project.clone / "requirements.txt").write_bytes(b"left-pad==1.0 \xff\xfe\n")
+    assert project.run()["status"] == "UNRESOLVED"
+
+
+def test_a_rename_is_checked_as_a_new_file(tmp_path):
+    project = Check(tmp_path, requirements=ONE_PIN)
+    git(project.clone, "mv", "requirements.txt", "requirements-prod.txt")
+    (project.clone / "requirements-prod.txt").write_text("left-pad==1.0\n")
+    git(project.clone, "add", "-A")
+    report = project.run(staged=True)
+    assert {f["file"]: f["status"] for f in report["files"]} == {"requirements.txt": "VERIFIED", "requirements-prod.txt": "BLOCK"}
+
+
+def test_intent_to_add_detached_head_and_a_merge_in_progress(project):
+    project.write("svc/requirements.txt", "left-pad==1.0\n")
+    git(project.clone, "add", "-N", "svc/requirements.txt")
+    assert project.run()["status"] == "BLOCK"
+    git(project.clone, "reset", "-q", "--hard")
+    git(project.clone, "checkout", "-q", "-b", "side")
+    commit_in(project.clone, {"svc/requirements.txt": "left-pad==1.0\n"})
+    git(project.clone, "checkout", "-q", "--detach", "origin/main")
+    git(project.clone, "merge", "-q", "--no-commit", "--no-ff", "side")
+    report = project.run(staged=True)
+    assert only(report)["file"] == "svc/requirements.txt" and report["status"] == "BLOCK"
+
+
+def test_a_symlink_or_submodule_in_the_index_is_unresolved_not_skipped(project):
+    os.symlink("app", project.clone / "link")
+    project.write("requirements.txt", ONE_PIN)
+    git(project.clone, "add", "-A")
+    report = project.run(staged=True)
+    assert report["status"] == "UNRESOLVED" and "symlink" in report["reasons"][0]
+    git(project.clone, "rm", "-q", "-f", "link")
+    git(project.clone, "update-index", "--add", "--cacheinfo", "160000," + git(project.clone, "rev-parse", "HEAD") + ",sub")
+    report = project.run(staged=True)
+    assert report["status"] == "UNRESOLVED" and "submodule" in report["reasons"][0]
+
+
+def test_git_variables_of_another_repository_are_not_followed(project, tmp_path):
+    """Git sets GIT_DIR while a hook runs; a check started from there must still read the repository it was asked about."""
+    other = GateRepo(tmp_path / "other")
+    other.commit(cavr_files(LOOSE))
+    project.write("requirements.txt", "left-pad==1.0\n")
+    env = {"GIT_DIR": str(other.root / ".git"), "GIT_WORK_TREE": str(other.root), "GIT_INDEX_FILE": str(other.root / ".git" / "index")}
+    done = run_cli(project.clone, "--json", tmp_path=tmp_path, **env)
+    report = json.loads(done.stdout)
+    assert (report["repository"], report["status"]) == (str(project.clone), "BLOCK")
+
+
+def test_cli_prints_the_json_document_also_at_the_deadline(project, capsys, monkeypatch):
+    monkeypatch.chdir(project.clone)
+    project.write("requirements.txt", ONE_PIN)
+    release = threading.Event()
+    monkeypatch.setattr(local_check, "DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(local_check, "read_base_policy", lambda start: release.wait(5))
+    try:
+        assert cli.main(["check", "requirements.txt", "--json"]) == 2
+        assert "did not finish" in json.loads(capsys.readouterr().out)["reasons"][0]
+    finally:
+        release.set()

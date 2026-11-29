@@ -404,3 +404,56 @@ def test_a_shell_reading_a_pipe_without_an_installer_passes(cwd):
 def test_a_runner_that_names_an_installer_it_cannot_place_blocks(command, cwd):
     installs = parse_command(command, cwd)
     assert installs and all(install.problem for install in installs), installs
+
+
+# --- review of PR 2: options before the subcommand, and installers read by what is known to be harmless ----------
+
+def _pip_general_options():
+    from pip._internal.cli import cmdoptions
+    for make in cmdoptions.general_group["options"]:
+        option = make()
+        for name in option._long_opts + option._short_opts:
+            yield [name, "5"] if option.takes_value() else [name]
+            if option.takes_value() and name.startswith("--"):
+                yield [f"{name}=5"]
+
+
+@pytest.mark.parametrize("options", list(_pip_general_options()), ids=" ".join)
+def test_an_install_after_any_general_option_of_the_real_pip_is_found(options, cwd):
+    """Verified, verified and refused by the capture, or blocked: never read as `not an install`."""
+    for command in (f"pip {' '.join(options)} install evil==1", f"python -m pip -q {' '.join(options)} install evil==1"):
+        installs = parse_command(command, cwd)
+        assert installs and all(i.problem or i.pip_argv[-2:] == ["install", "evil==1"] for i in installs), command
+
+
+@pytest.mark.parametrize("command", ["pip --time 60 install x==1", "pip --new-option 5 install x==1", "pip --new-option 5 download x",
+                                     "pip instal x==1", "pip sync r.txt", "pip --new-option list install x==1",
+                                     "python --check-hash-based-pycs always -m pip install x==1", "python --new -m pip install x==1"])
+def test_pip_forms_cavr_does_not_know_are_not_passed(command, cwd):
+    assert parse_command(command, cwd), command
+
+
+@pytest.mark.parametrize("command", ["pip --timeout 60 list", "pip --new-option 5 list", "pip -vv show install", "pip --cache-dir /x freeze",
+                                     "pip config list", "pip cache purge", "pip hash x.whl", "pip help install", "pip -V", "pip",
+                                     "python --version", "python --check-hash-based-pycs always -m pip list", "pip inspect", "pip index versions x"])
+def test_pip_commands_that_install_nothing_still_pass(command, cwd):
+    assert parse_command(command, cwd) == []
+
+
+@pytest.mark.parametrize("command", [
+    "uv remove requests", "uv version --bump patch", "uv export", "uv tree", "uv format", "uv self update", "uv brandnew x", "uv pip compile r.in",
+    "uv pip --quiet install x==1", "uv pip brandnew", "uv --directory x pip install y", "poetry remove x", "poetry build", "poetry brandnew",
+    "poetry --brandnew x add y", "pipx brandnew", "pipx --quiet install x", "conda remove x", "conda brandnew", "pipenv --python 3.11 install",
+    "pipenv uninstall x", "pdm remove x", "pdm brandnew", "rye remove x", "rye brandnew"])
+def test_installer_commands_that_are_not_known_to_be_harmless_block(command, cwd):
+    installs = parse_command(command, cwd)
+    assert installs and all(i.problem for i in installs), installs
+
+
+@pytest.mark.parametrize("command", [
+    "uv --version", "uv pip list", "uv pip freeze", "uv pip show x", "uv pip check", "uv pip tree", "uv pip uninstall x", "uv cache clean",
+    "uv python list", "uv help", "uv venv", "uv init", "uv version", "uv export --frozen", "uv tree --frozen", "poetry show", "poetry --version",
+    "poetry check", "poetry -q show x", "poetry env info", "poetry version patch", "poetry export", "pipx list", "pipx --version", "pipx uninstall x",
+    "conda list", "conda --version", "conda info", "conda activate x", "pipenv --venv", "pipenv graph", "pdm list", "rye show"])
+def test_installer_commands_that_install_nothing_still_pass_2(command, cwd):
+    assert parse_command(command, cwd) == []

@@ -1,33 +1,45 @@
-"""The git pre-commit check: a committed `.githooks/pre-commit` and, only when nothing is switched off, core.hooksPath.
+"""The git check of staged dependency files: committed hooks in `.githooks/` and, only when nothing is switched off or
+on by it, core.hooksPath.
 
-`install(repository)` writes `.githooks/pre-commit` (`hook_assets/pre-commit.sh`: `asent check --staged` when dependency
-files are staged) and connects it:
+`install(repository)` writes `.githooks/pre-commit` and `.githooks/pre-merge-commit` (a merge runs only the latter), both
+`hook_assets/pre-commit.sh`, and connects them. `hooks_path` in the result:
 
-    hooks_path "set"             no core.hooksPath at any level (local, worktree, global, system) and no hook in the
-                                 repository's hooks folder: `core.hooksPath = .githooks` is set for this repository
-    hooks_path "already"         core.hooksPath already is this .githooks folder
-    hooks_path "connected"       the existing hooks folder's pre-commit already calls .githooks/pre-commit
-    hooks_path "kept-existing"   there is another hooks path or hook: it is never overridden (setting core.hooksPath
-                                 would switch those hooks off); `line` is what to add to its pre-commit
-    hooks_path "opted-out"       `git config --local asent.hooks off` (what Undo records)
+    "set"            no core.hooksPath at any level (local, worktree, global, system), no hook in the repository's hooks
+                     folder, and nothing but our hooks in .githooks: `core.hooksPath = .githooks` is set for this
+                     repository (and recorded in asent.hooksPathSet)
+    "already"        core.hooksPath already is this .githooks folder
+    "connected"      the existing hooks folder's pre-commit already calls .githooks/pre-commit
+    "kept-existing"  there is another hooks path or hook: never overridden, because setting core.hooksPath would switch
+                     those hooks off; `line` is what to add to its pre-commit
+    "other-hooks"    .githooks holds other files too: setting the path would start running them, so it is not set;
+                     `existing` names them and `line` is the command for a person who has read them
+    "opted-out"      `git config --local asent.hooks off` (what Undo records)
+    "not-executable" (auto) git would silently ignore the committed hook
 
 `install(auto=True)` is what the VS Code extension runs for a trusted folder: it writes no file and sets the path only
-when `.githooks` holds exactly the pre-commit this version ships, byte for byte, so a repository cannot use it to get
-other code run; otherwise "not-ours". `uninstall` unsets core.hooksPath when it is ours and removes an unmodified
-pre-commit; `keep_files=True` (Undo) leaves the committed file and records the opt-out.
+when `.githooks` holds nothing but our hooks, byte for byte (this version's or an earlier one's, `SHIPPED`) and
+executable, so a repository cannot use it to get other code run; otherwise "not-ours". A hook that a person edited is never
+overwritten. `uninstall` unsets core.hooksPath only when asent set it and removes unmodified hooks; `keep_files=True` (Undo)
+leaves the committed files and records the opt-out.
+
+Not covered (README): `git commit --no-verify`, rebase, `git am`, cherry-pick and fast-forward run other hooks or none; a
+branch without `.githooks/` has no hook; later commits can add hooks to `.githooks/`.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 from pathlib import Path
 
 HOOKS_DIR = ".githooks"
 NAME = "pre-commit"
+NAMES = (NAME, "pre-merge-commit")
 TEMPLATE = Path(__file__).resolve().parent / "hook_assets" / "pre-commit.sh"
-MARKER = "# asent-pre-commit-version:"
+SHIPPED: frozenset[str] = frozenset()  # SHA-256 of the hook in earlier releases (they may be replaced)
 LINE = f'sh "$(git rev-parse --show-toplevel)/{HOOKS_DIR}/{NAME}" || exit 1'
-OPT_OUT = "asent.hooks"
+SET_COMMAND = f"git config core.hooksPath {HOOKS_DIR}"
+OPT_OUT, SET_BY_US = "asent.hooks", "asent.hooksPathSet"
 
 
 class GitHooksError(ValueError):
@@ -40,58 +52,90 @@ def hook_text() -> str:
 
 def install(repository, auto: bool = False) -> dict:
     top = _top(repository)
-    path = top / HOOKS_DIR / NAME
-    for part in (top / HOOKS_DIR, path):
+    folder = top / HOOKS_DIR
+    paths = {name: folder / name for name in NAMES}
+    for part in (folder, *paths.values()):
         if part.is_symlink():
             raise GitHooksError(f"{part.relative_to(top)} is a symlink; refusing to write through it")
-    current = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
-    result = {"repository": str(top), "file": f"{HOOKS_DIR}/{NAME}", "file_change": "unchanged", "hooks_path": None,
-              "existing": None, "line": None}
+    result = {"repository": str(top), "files": {f"{HOOKS_DIR}/{name}": "unchanged" for name in NAMES}, "hooks_path": None,
+              "existing": None, "line": None, "note": None}
+    states = {name: _state(path) for name, path in paths.items()}
+    others = sorted(entry.name for entry in folder.iterdir() if entry.name not in NAMES) if folder.is_dir() else []
     if auto:
-        names = sorted(entry.name for entry in (top / HOOKS_DIR).iterdir()) if (top / HOOKS_DIR).is_dir() else []
-        if current != hook_text() or names != [NAME]:
+        if states[NAME] not in ("ours", "older") or "foreign" in states.values() or others:
             return {**result, "hooks_path": "not-ours"}
+        if any(states[name] != "absent" and not os.access(path, os.X_OK) for name, path in paths.items()):
+            return {**result, "hooks_path": "not-executable"}
         if _config(top, "--local", "--get", OPT_OUT) == ["off"]:
             return {**result, "hooks_path": "opted-out"}
     else:
-        if (current is not None and MARKER not in current) or (path.exists() and not path.is_file()):
-            raise GitHooksError(f"{HOOKS_DIR}/{NAME} exists and was not written by asent; add this line to it instead: "
-                                "asent check --staged || exit 1")
-        if current != hook_text():
-            _write(path, hook_text())
-            result["file_change"] = "written"
+        for name, state in states.items():
+            if state == "foreign":
+                raise GitHooksError(f"{HOOKS_DIR}/{name} exists and is not (or no longer) the file asent wrote; it is left as it "
+                                    "is. Add this line to it instead: asent check --staged || exit 1")
+        for name, path in paths.items():
+            if states[name] != "ours":
+                _write(path, hook_text())
+                result["files"][f"{HOOKS_DIR}/{name}"] = "written"
+            elif not os.access(path, os.X_OK):
+                os.chmod(path, 0o755)
+                result["files"][f"{HOOKS_DIR}/{name}"] = "made executable"
+        tracked = (_git(top, "ls-files", "-s", "--", HOOKS_DIR) or "").splitlines()
+        if any(line.startswith("100644") and line.rpartition("/")[2] in NAMES for line in tracked):
+            result["note"] = ("git has the hooks as not executable, so clones would ignore them; run: "
+                              f"git update-index --chmod=+x {' '.join(f'{HOOKS_DIR}/{name}' for name in NAMES)}")
         _config(top, "--local", "--unset-all", OPT_OUT)
-    return {**result, **_connect(top)}
+    return {**result, **_connect(top, others)}
 
 
 def uninstall(repository, keep_files: bool = False) -> dict:
     top = _top(repository)
-    path = top / HOOKS_DIR / NAME
-    result = {"repository": str(top), "file": f"{HOOKS_DIR}/{NAME}", "file_change": "absent", "hooks_path": "not-set"}
+    result = {"repository": str(top), "files": {}, "hooks_path": "not-set", "existing": None, "line": None, "note": None}
     if _config(top, "--local", "--get-all", "core.hooksPath") == [HOOKS_DIR]:
-        _config(top, "--local", "--unset-all", "core.hooksPath")
-        result["hooks_path"] = "unset"
+        if _config(top, "--local", "--get", SET_BY_US) == ["true"]:
+            _config(top, "--local", "--unset-all", "core.hooksPath")
+            _config(top, "--local", "--unset-all", SET_BY_US)
+            result["hooks_path"] = "unset"
+        else:
+            result["hooks_path"] = "kept"  # it was .githooks before asent: not ours to switch off
     if keep_files:
         _config(top, "--local", OPT_OUT, "off")
-        result["file_change"] = "kept"
-    elif path.is_file() and not path.is_symlink():
-        if path.read_text(encoding="utf-8", errors="replace") == hook_text():
+    for name in NAMES:
+        path = top / HOOKS_DIR / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        if keep_files:
+            state = "kept"
+        elif _state(path) in ("ours", "older"):
             path.unlink()
-            result["file_change"] = "removed"
-            try:
-                path.parent.rmdir()  # only when empty
-            except OSError:
-                pass
+            state = "removed"
         else:
-            result["file_change"] = "kept-modified"
+            state = "kept-modified"
+        result["files"][f"{HOOKS_DIR}/{name}"] = state
+    if not keep_files:
+        try:
+            (top / HOOKS_DIR).rmdir()  # only when empty
+        except OSError:
+            pass
     return result
 
 
 # --- internals ---------------------------------------------------------------------------------------------------
 
-def _connect(top: Path) -> dict:
-    set_at = _config(top, "--show-origin", "--get-all", "core.hooksPath") or []
-    values = [entry.split("\t", 1)[-1] for entry in set_at]
+def _state(path: Path) -> str:
+    """"absent", "ours" (exactly this version's bytes), "older" (an earlier release's) or "foreign"."""
+    if not path.exists():
+        return "absent"
+    if not path.is_file():
+        return "foreign"
+    data = path.read_bytes()
+    if data == TEMPLATE.read_bytes():
+        return "ours"
+    return "older" if hashlib.sha256(data).hexdigest() in SHIPPED else "foreign"
+
+
+def _connect(top: Path, others: list[str]) -> dict:
+    values = [entry.split("\t", 1)[-1] for entry in _config(top, "--show-origin", "--get-all", "core.hooksPath") or []]
     if values:
         effective = values[-1]
         directory = Path(os.path.normpath(top / os.path.expanduser(effective)))
@@ -103,7 +147,9 @@ def _connect(top: Path) -> dict:
         hooks = sorted(entry.name for entry in directory.iterdir() if not entry.name.endswith(".sample")) \
             if directory.is_dir() else []
         if not hooks:
-            if _config(top, "--local", "core.hooksPath", HOOKS_DIR) is None:
+            if others:
+                return {"hooks_path": "other-hooks", "existing": f"{HOOKS_DIR} also holds {', '.join(others)}", "line": SET_COMMAND}
+            if _config(top, "--local", "core.hooksPath", HOOKS_DIR) is None or _config(top, "--local", SET_BY_US, "true") is None:
                 raise GitHooksError("git config core.hooksPath could not be set")
             return {"hooks_path": "set"}
         existing = f"{directory} holds {', '.join(hooks)}"
@@ -137,23 +183,29 @@ def _top(repository) -> Path:
 
 
 def _config(top: Path, *args):
-    """`git config ARGS` with the user's real configuration: its output lines, or None when it failed (or is unset)."""
+    """`git config ARGS` with the user's real configuration: its output lines; None when the key is not set.
+
+    A git that fails in any other way (broken configuration, timeout) is an error, never "not set".
+    """
     out = _git(top, "config", *args)
-    return None if out is None else [line for line in out.splitlines() if line] if out else []
+    return None if out is None else [line for line in out.splitlines() if line]
 
 
 def _git(top: Path, *args):
+    """git's output, or None for exit 1 or 5 (git config: not set)."""
     try:
         done = subprocess.run(["git", *args], cwd=top, capture_output=True, text=True, timeout=30,
                               env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitHooksError(f"git {args[0]} failed: {exc}") from None
+    if done.returncode not in (0, 1, 5):
+        raise GitHooksError(f"git {args[0]} failed: {done.stderr.strip()}")
     return done.stdout.strip("\n") if done.returncode == 0 else None
 
 
 def _write(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(text, encoding="utf-8")
+    temporary.write_text(text, encoding="utf-8", newline="\n")
     os.chmod(temporary, 0o755)
     os.replace(temporary, path)

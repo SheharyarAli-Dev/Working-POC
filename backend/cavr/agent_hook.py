@@ -8,7 +8,8 @@ run_in_background}, `cwd`, and common fields. What the hook answers:
     every install VERIFIED and       exit 0 with `hookSpecificOutput`: permissionDecision "ask" and `updatedInput`,
     rewritable                       the same tool_input with each install replaced by the hash-pinned install of
                                      exactly the verified tree (the pip shim's form: --require-hashes --no-deps
-                                     --only-binary :all: -r <file of name==version --hash=sha256:...>), so pip cannot
+                                     --only-binary :all: -r <file of name==version --hash=sha256:...>, and no pip
+                                     configuration file: env PIP_CONFIG_FILE=/dev/null), so pip cannot
                                      resolve or download anything CAVR did not check. "ask" shows the user the
                                      rewritten command; it never auto-approves.
     anything else                    exit 2 with a short message on stderr, which Claude Code gives to the agent:
@@ -50,6 +51,9 @@ EXIT_ALLOW, EXIT_BLOCK = 0, 2
 # call's own input, and allow and updatedInput apply" (agent_hook_install.MATCHER is "Bash|Monitor"). Any other tool
 # with a command is blocked even when VERIFIED.
 REWRITE_TOOLS = {"Bash", "Monitor"}
+# In front of the rewritten pip: `--isolated` still reads the global and the environment's pip.conf, where `[install]
+# requirement` would add a package that was not verified. `env` works behind every wrapper (sudo, timeout, exec, ...).
+NO_PIP_CONFIG = f"env PIP_CONFIG_FILE={os.devnull}"
 HEADER = "ASENT CAVR blocked this command (fail-closed); nothing was installed."
 
 # pip install options that are carried into the hash-pinned install: they change where or how verbosely the
@@ -57,7 +61,7 @@ HEADER = "ASENT CAVR blocked this command (fail-closed); nothing was installed."
 CARRIED_OPTIONS = {"--user", "--target", "--prefix", "--root", "--upgrade", "--force-reinstall", "--ignore-installed",
                    "--quiet", "--verbose", "--no-warn-script-location", "--no-warn-conflicts", "--break-system-packages",
                    "--no-cache-dir", "--cache-dir", "--dry-run", "--compile", "--no-compile", "--proxy", "--cert",
-                   "--client-cert", "--timeout", "--retries", "--progress-bar", "--log", "--no-color",
+                   "--client-cert", "--timeout", "--retries", "--resume-retries", "--progress-bar", "--log", "--no-color",
                    "--require-virtualenv", "--root-user-action", "--report", "--python", "--exists-action"}
 # Options the pinned form already decides; they are dropped. Every other option makes the install not rewritable.
 REDUNDANT_OPTIONS = {"--no-deps", "--require-hashes", "--isolated", "--disable-pip-version-check", "--no-input", "--pre",
@@ -118,17 +122,17 @@ def main(stdin=None, stdout=None, stderr=None, *, environ=None, settings=None, d
 
 
 def decide(installs, command, tool_name, tool_input, cwd: Path, settings: dict, started: float, deadline: float,
-           policy_start: Path | None = None) -> dict:
+           policy_start: Path | None = None, what: str = "hook") -> dict:
     """{allow: False, lines} or {allow: True, output}. Runs CAVR on every install; may raise (main blocks then).
 
-    The policy is that of the repository containing `policy_start` (default: `cwd`).
+    The policy is that of the repository containing `policy_start` (default: `cwd`); `what` is the name in the time line.
     """
     from backend.cavr.base_policy import read_base_policy
     from backend.cavr.capture import parse_pip_command
 
     verifiable = [install for install in installs if install.problem is None]
     policy = (settings["policy_reader"] or read_base_policy)(policy_start or cwd) if verifiable else None
-    run = LocalRun(settings, started, deadline) if verifiable and policy["result"] == "OK" else None
+    run = LocalRun(settings, started, deadline, what) if verifiable and policy["result"] == "OK" else None
 
     rows = []
     for install in installs:
@@ -169,7 +173,8 @@ def _rewrite(command, rows, run) -> dict:
         files.append(str(path))
         count += len(lines)
         arguments = [*pip_shim.PIP_INSTALL_OPTIONS, *options, "-r", str(path)]
-        replacements.append((install.span, f"{install.program_text} install " + " ".join(shlex.quote(a) for a in arguments)))
+        replacements.append((install.span, f"{NO_PIP_CONFIG} {install.program_text} install "
+                                           + " ".join(shlex.quote(a) for a in arguments)))
     if why:
         return {"ok": False, "why": why}
     return {"ok": True, "command": rewrite_text(command, replacements), "files": files, "count": count}

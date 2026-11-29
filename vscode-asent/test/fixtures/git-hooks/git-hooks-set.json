@@ -1,8 +1,11 @@
 {
   "repository": "/workspace/project",
-  "file": ".githooks/pre-commit",
-  "file_change": "unchanged",
+  "files": {
+    ".githooks/pre-commit": "unchanged",
+    ".githooks/pre-merge-commit": "unchanged"
+  },
   "hooks_path": "set",
   "existing": null,
-  "line": null
+  "line": null,
+  "note": null
 }

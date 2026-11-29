@@ -58,7 +58,16 @@ Needs VS Code 1.95 or newer.
 
 ## Workspace Trust and activation
 
-In an untrusted folder only **Show report**, Doctor and Stop dashboard work; Init, Run gate and the dashboard say they need a
+**Checks on save.** Saving `requirements*.txt`, `pyproject.toml` or `dependencies.lock.json` in a trusted folder runs
+`asent check --json` on that file in the background, 1.5 s after the last save; a newer save stops the older run. The
+result is in Problems (source `ASENT CAVR`, separate from the gate's entries): REJECTED and BLOCK are errors, UNRESOLVED
+and a check that could not run are warnings. Nothing waits for it.
+
+**Git pre-commit check.** In a trusted folder with a committed `.githooks/pre-commit`, the extension runs `asent git-hooks
+install --auto`: asent sets `core.hooksPath` only when no other hooks exist and the file is exactly the one it ships. A
+notification says so, with **Undo**. When other hooks exist nothing is changed and the line to add is shown.
+
+In an untrusted folder none of this runs, and only **Show report**, Doctor and Stop dashboard work; Init, Run gate and the dashboard say they need a
 trusted folder. The folder's own `.vscode/settings.json` cannot set `asent.path` or `asent.baseBranch` there.
 The extension activates only in a folder that has `.asent/` or `asent-report.json`, or when you run one of its commands.
 

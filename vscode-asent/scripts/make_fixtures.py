@@ -186,7 +186,10 @@ def _git_hooks(work, monkeypatch, existing):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     origin = GateRepo(work / "origin")
-    origin.commit({**cavr_files(), ".githooks/pre-commit": git_hooks.hook_text()}, message="reviewed .asent/ and .githooks/")
+    origin.commit(cavr_files(), message="reviewed .asent/")
+    git_hooks.install(origin.root)
+    git(origin.root, "add", "-A")
+    git(origin.root, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "asent git-hooks install")
     git(work, "clone", "-q", str(origin.root), str(work / "repo"))
     if existing:
         git(work / "repo", "config", "core.hooksPath", "my-hooks")

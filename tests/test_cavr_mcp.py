@@ -56,7 +56,7 @@ def request(method, params=None, identifier=1):
 
 # --- protocol ------------------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("asked, given", [("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("2026-07-28", "2025-06-18"),
+@pytest.mark.parametrize("asked, given", [("2025-06-18", "2025-06-18"), ("2024-11-05", "2024-11-05"), ("2026-07-28", "2025-06-18"), ("2025-03-26", "2025-06-18"),
                                           ("1.0", "2025-06-18"), (None, "2025-06-18"), (7, "2025-06-18")])
 def test_initialize_negotiates_the_protocol_version(asked, given):
     reply = handle(request("initialize", {"protocolVersion": asked, "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}), ".")
@@ -319,3 +319,23 @@ def test_the_server_answers_each_request_before_the_next_one_is_sent(tmp_path):
         watchdog.cancel()
         process.kill()
         process.stdout.close()
+
+
+def test_a_lone_surrogate_does_not_stop_the_server():
+    out = io.BytesIO()
+    lines = [b'{"jsonrpc": "2.0", "id": "\\ud800", "method": "ping"}', b'{"jsonrpc": "2.0", "id": 2, "method": "\\udfff"}', request("ping", identifier=3)]
+    assert serve(io.BytesIO(b"\n".join(lines) + b"\n"), out, ".") == 0
+    assert [json.loads(line)["id"] for line in out.getvalue().splitlines()] == ["\ud800", 2, 3]
+
+
+def test_files_that_are_not_utf_8_are_refused_and_an_existing_mode_is_kept(tmp_path):
+    (tmp_path / ".mcp.json").write_bytes(b'{"x": "\xff"}')
+    with pytest.raises(HookInstallError):
+        install(tmp_path)
+    (tmp_path / ".mcp.json").unlink()
+    (tmp_path / ".claude").mkdir()
+    settings = tmp_path / ".claude" / "settings.json"
+    settings.write_text("{}")
+    settings.chmod(0o600)
+    install(tmp_path)
+    assert settings.stat().st_mode & 0o777 == 0o600

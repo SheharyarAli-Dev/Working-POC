@@ -2,7 +2,7 @@
 // entries. The reports below have the shape backend/cavr/local_check.py writes (tests/test_cavr_check_cli.py); they are
 // inputs of a display function, not results.
 import * as assert from "assert";
-import { isDependencyFile, readCheck, checkProblems, failureProblem, CheckScheduler, CheckError, CheckReport } from "../../src/check";
+import { configuredFiles, isDependencyFile, readCheck, checkProblems, failureProblem, CheckScheduler, CheckError, CheckReport } from "../../src/check";
 import { checkArgs } from "../../src/args";
 import { AsentCancelled, AsentNotFound, AsentOutputError } from "../../src/cli";
 
@@ -19,12 +19,18 @@ const report = (file: object, over: object = {}) => ({
 
 describe("which saved files are checked", () => {
   it("requirements*.txt, pyproject.toml and the lockfile", () => {
-    for (const name of ["requirements.txt", "requirements-dev.txt", "svc/requirements.txt", "requirements/base.txt", "pyproject.toml",
+    for (const name of ["requirements.txt", "dev-requirements.txt", "requirements-dev.txt", "svc/requirements.txt", "requirements/base.txt", "pyproject.toml",
       "svc/pyproject.toml", "dependencies.lock.json"]) assert.strictEqual(isDependencyFile(name), true, name);
   });
   it("nothing else", () => {
     for (const name of ["app.py", "README.txt", "docs/requirements.md", "svc/dependencies.lock.json", "", "../requirements.txt",
-      "/etc/requirements.txt", "notrequirements.txt"]) assert.strictEqual(isDependencyFile(name), false, name);
+      "/etc/requirements.txt", "deps/prod.txt"]) assert.strictEqual(isDependencyFile(name), false, name);
+  });
+  it("the files .asent/config.json names, whatever they are called", () => {
+    const names = configuredFiles('{"modules": {"CAVR": {"requirements_files": ["deps/prod.txt", "pins.in", 3]}}}');
+    assert.deepStrictEqual(names, ["deps/prod.txt", "pins.in"]);
+    assert.ok(isDependencyFile("deps/prod.txt", names) && isDependencyFile("deps\\prod.txt", names) && !isDependencyFile("../pins.in", ["../pins.in"]));
+    for (const bad of ["", "{oops", "[]", "null", '{"modules": {"CAVR": {"requirements_files": "x"}}}']) assert.deepStrictEqual(configuredFiles(bad), []);
   });
   it("Windows separators", () => assert.strictEqual(isDependencyFile("svc\\requirements.txt"), true));
 });

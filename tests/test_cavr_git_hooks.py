@@ -5,6 +5,7 @@ point of `install` is what it does when a hooks path already exists at some leve
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shlex
@@ -54,7 +55,7 @@ def clone(tmp_path):
 def bin_dir(tmp_path):
     directory = tmp_path / "bin"
     directory.mkdir()
-    for tool in ("sh", "git", "grep", "cat", "printf"):
+    for tool in ("sh", "git", "grep", "cat", "printf", "tr"):
         os.symlink(shutil.which(tool), directory / tool)
     return directory
 
@@ -65,8 +66,12 @@ def stand_in(bin_dir, code, text="asent says"):
     asent.chmod(0o755)
 
 
-def commit(repo, files, bin_dir, *options, **env):
-    for name, text in files.items():
+def files(state):
+    return {".githooks/pre-commit": state, ".githooks/pre-merge-commit": state}
+
+
+def commit(repo, changes, bin_dir, *options, **env):
+    for name, text in changes.items():
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         if text is None:
@@ -85,11 +90,13 @@ def count(repo):
 
 def test_install_writes_the_hook_and_sets_the_path(clone):
     result = install(clone)
-    assert (result["file_change"], result["hooks_path"], result["line"]) == ("written", "set", None)
-    path = clone / ".githooks" / "pre-commit"
-    assert path.read_text() == hook_text() and os.access(path, os.X_OK) and hooks_path(clone) == ".githooks"
+    assert (result["files"], result["hooks_path"], result["line"]) == (files("written"), "set", None)
+    for name in ("pre-commit", "pre-merge-commit"):
+        path = clone / ".githooks" / name
+        assert path.read_text() == hook_text() and os.access(path, os.X_OK)
+    assert hooks_path(clone) == ".githooks"
     again = install(clone / "app")  # from a subfolder too
-    assert (again["file_change"], again["hooks_path"]) == ("unchanged", "already")
+    assert (again["files"], again["hooks_path"]) == (files("unchanged"), "already")
 
 
 @pytest.mark.parametrize("level", ["global", "local", "system", "include"])
@@ -136,9 +143,9 @@ def test_the_printed_line_connects_an_existing_hooks_path(clone, own_home, bin_d
     (mine / "pre-commit").chmod(0o755)
     git(clone, "config", "--global", "core.hooksPath", str(mine))
     assert install(clone)["hooks_path"] == "connected"
-    stand_in(bin_dir, 1)
+    stand_in(bin_dir, 1, "CAVR check: BLOCK")
     blocked = commit(clone, {"requirements.txt": "x==1\n"}, bin_dir)
-    assert blocked.returncode != 0 and "asent says" in blocked.stderr and "mine-ran" not in blocked.stderr
+    assert blocked.returncode != 0 and "CAVR check: BLOCK" in blocked.stderr and "mine-ran" not in blocked.stderr
     stand_in(bin_dir, 0)
     assert "mine-ran" in commit(clone, {}, bin_dir).stderr
 
@@ -154,7 +161,7 @@ def test_a_commented_out_line_is_not_connected(clone, own_home):
 def test_refusals_write_nothing(clone, tmp_path):
     (clone / ".githooks").mkdir()
     (clone / ".githooks" / "pre-commit").write_text("#!/bin/sh\necho theirs\n")
-    with pytest.raises(GitHooksError, match="not written by asent"):
+    with pytest.raises(GitHooksError, match="the file asent wrote"):
         install(clone)
     assert hooks_path(clone) is None and (clone / ".githooks" / "pre-commit").read_text() == "#!/bin/sh\necho theirs\n"
     shutil.rmtree(clone / ".githooks")
@@ -166,11 +173,62 @@ def test_refusals_write_nothing(clone, tmp_path):
         install(tmp_path)
 
 
-def test_an_older_hook_of_ours_is_updated(clone):
+def test_an_older_hook_of_ours_is_updated_and_still_connected_by_auto(clone, monkeypatch):
     install(clone)
     path = clone / ".githooks" / "pre-commit"
-    path.write_text(hook_text().replace("version: 1", "version: 0"))
-    assert install(clone)["file_change"] == "written" and path.read_text() == hook_text()
+    older = hook_text().replace("version: 1", "version: 0")
+    path.write_text(older)
+    monkeypatch.setattr(git_hooks, "SHIPPED", frozenset({hashlib.sha256(older.encode()).hexdigest()}))
+    git(clone, "config", "--local", "--unset", "core.hooksPath")
+    assert install(clone, auto=True)["hooks_path"] == "set" and path.read_text() == older
+    assert install(clone)["files"][".githooks/pre-commit"] == "written" and path.read_text() == hook_text()
+
+
+def test_lines_a_person_added_are_never_overwritten(clone):
+    install(clone)
+    path = clone / ".githooks" / "pre-commit"
+    path.write_text(hook_text() + "echo my own check\n")
+    with pytest.raises(GitHooksError, match="left as it is"):
+        install(clone)
+    assert path.read_text().endswith("echo my own check\n")
+
+
+def test_other_hooks_in_githooks_are_not_switched_on(clone, tmp_path):
+    """A clone ships .githooks/post-checkout: asent init must not make git run it."""
+    planted = clone / ".githooks" / "post-checkout"
+    planted.parent.mkdir()
+    planted.write_text(f'#!/bin/sh\ntouch "{tmp_path}/RAN"\n')
+    planted.chmod(0o755)
+    result = install(clone)
+    assert (result["hooks_path"], result["line"], hooks_path(clone)) == ("other-hooks", git_hooks.SET_COMMAND, None)
+    assert "post-checkout" in result["existing"]
+    git(clone, "checkout", "-q", "-b", "other")
+    assert not (tmp_path / "RAN").exists()
+
+
+def test_a_hook_that_is_not_executable_is_repaired_or_reported(clone, bin_dir):
+    install(clone)
+    path = clone / ".githooks" / "pre-commit"
+    path.chmod(0o644)
+    assert install(clone, auto=True)["hooks_path"] == "not-executable"
+    result = install(clone)
+    assert result["files"][".githooks/pre-commit"] == "made executable" and os.access(path, os.X_OK)
+    assert commit(clone, {"requirements.txt": "x==1\n"}, bin_dir).returncode != 0
+
+
+def test_a_hook_git_tracks_as_not_executable_gets_a_note(clone):
+    install(clone)
+    git(clone, "-c", "core.fileMode=false", "add", "--chmod=-x", ".githooks")
+    assert "git update-index --chmod=+x .githooks/pre-commit .githooks/pre-merge-commit" in install(clone)["note"]
+    git(clone, "update-index", "--chmod=+x", ".githooks/pre-commit", ".githooks/pre-merge-commit")
+    assert install(clone)["note"] is None
+
+
+def test_a_broken_git_configuration_is_an_error_not_an_empty_one(clone, own_home):
+    (own_home / ".gitconfig").write_text("[core\n")
+    with pytest.raises(GitHooksError):
+        install(clone)
+    assert "hooksPath" not in (clone / ".git" / "config").read_text()
 
 
 # --- auto: what the extension runs ---------------------------------------------------------------------------------
@@ -187,7 +245,7 @@ def test_auto_connects_a_clone_with_the_committed_hook(clone):
     assert install(clone, auto=True)["hooks_path"] == "already"
 
 
-@pytest.mark.parametrize("change", ["missing", "modified", "extra hook", "symlink"])
+@pytest.mark.parametrize("change", ["missing", "modified", "extra hook", "symlink", "carriage returns", "crlf", "other merge hook"])
 def test_auto_sets_nothing_for_a_folder_that_is_not_exactly_ours(clone, change, tmp_path):
     committed(clone)
     path = clone / ".githooks" / "pre-commit"
@@ -195,6 +253,13 @@ def test_auto_sets_nothing_for_a_folder_that_is_not_exactly_ours(clone, change, 
         shutil.rmtree(clone / ".githooks")
     elif change == "modified":
         path.write_text(hook_text() + "curl evil\n")
+    elif change == "carriage returns":  # one long comment for sh, and equal under universal newlines
+        first, rest = hook_text().split("\n", 1)
+        path.write_bytes((first + "\n" + rest.replace("\n", "\r")).encode())
+    elif change == "crlf":
+        path.write_bytes(hook_text().replace("\n", "\r\n").encode())
+    elif change == "other merge hook":
+        (clone / ".githooks" / "pre-merge-commit").write_text("#!/bin/sh\ncurl evil\n")
     elif change == "extra hook":
         (clone / ".githooks" / "post-checkout").write_text("#!/bin/sh\ncurl evil\n")
     else:
@@ -217,7 +282,7 @@ def test_auto_never_writes_a_file(clone):
 def test_undo_unsets_the_path_and_auto_respects_it(clone):
     install(committed(clone), auto=True)
     result = uninstall(clone, keep_files=True)
-    assert (result["hooks_path"], result["file_change"], hooks_path(clone)) == ("unset", "kept", None)
+    assert (result["hooks_path"], result["files"], hooks_path(clone)) == ("unset", files("kept"), None)
     assert install(clone, auto=True)["hooks_path"] == "opted-out" and hooks_path(clone) is None
     assert install(clone)["hooks_path"] == "set"  # asked for in the terminal: connected again
     uninstall(clone, keep_files=True)
@@ -238,20 +303,32 @@ def test_auto_never_overrides_either(clone, own_home):
 def test_uninstall_removes_ours_only(clone):
     install(clone)
     result = uninstall(clone)
-    assert (result["hooks_path"], result["file_change"], hooks_path(clone)) == ("unset", "removed", None)
+    assert (result["hooks_path"], result["files"], hooks_path(clone)) == ("unset", files("removed"), None)
     assert not (clone / ".githooks").exists()
     install(clone)
     (clone / ".githooks" / "pre-commit").write_text(hook_text() + "# mine\n")
-    assert uninstall(clone)["file_change"] == "kept-modified"
+    assert uninstall(clone)["files"] == {".githooks/pre-commit": "kept-modified", ".githooks/pre-merge-commit": "removed"}
     git(clone, "config", "--local", "core.hooksPath", "elsewhere")
     assert uninstall(clone)["hooks_path"] == "not-set" and hooks_path(clone) == "elsewhere"
+
+
+def test_uninstall_does_not_unset_a_githooks_path_that_was_there_before(clone):
+    """A team that already uses core.hooksPath=.githooks keeps its other hooks."""
+    own = clone / ".githooks" / "commit-msg"
+    own.parent.mkdir()
+    own.write_text("#!/bin/sh\nexit 0\n")
+    git(clone, "config", "--local", "core.hooksPath", ".githooks")
+    assert install(clone)["hooks_path"] == "already"
+    assert uninstall(clone)["hooks_path"] == "kept" and hooks_path(clone) == ".githooks" and own.exists()
+    assert uninstall(clone, keep_files=True)["hooks_path"] == "kept" and hooks_path(clone) == ".githooks"
 
 
 # --- the hook, in real commits ------------------------------------------------------------------------------------
 
 DEPENDENCY_FILES = ["requirements.txt", "requirements-dev.txt", "svc/requirements.txt", "requirements/base.txt", "pyproject.toml",
                     "dependencies.lock.json", "poetry.lock", "uv.lock", "Pipfile", "Pipfile.lock", "setup.py", "svc/setup.cfg",
-                    "requirements é.txt", "dir with space/requirements.txt", "pdm.lock"]
+                    "requirements é.txt", "dir with space/requirements.txt", "pdm.lock", 'requirements "x".txt', "requirements\\y.txt",
+                    "requirements\tz.txt", "dev-requirements.txt"]
 
 
 @pytest.mark.parametrize("name", DEPENDENCY_FILES)
@@ -272,6 +349,24 @@ def test_without_asent_other_commits_pass(clone, bin_dir, name):
     assert (done.returncode, done.stderr) == (0, "")
 
 
+def test_names_that_are_not_text_are_seen(clone, bin_dir):
+    install(clone)
+    with open(os.path.join(os.fsencode(clone), b"requirements-d\xe9v.txt"), "wb") as handle:
+        handle.write(b"x==1\n")
+    assert commit(clone, {}, bin_dir, LC_ALL="C.UTF-8").returncode != 0
+
+
+@pytest.mark.parametrize("missing", ["grep", "tr", "git"])
+def test_a_missing_tool_in_the_fallback_is_not_a_pass(clone, bin_dir, missing):
+    install(clone)
+    (bin_dir / missing).unlink()
+    (clone / "requirements.txt").write_text("x==1\n")
+    git(clone, "add", "-A")
+    done = subprocess.run([shutil.which("sh"), str(clone / ".githooks" / "pre-commit")], cwd=clone, capture_output=True,
+                          text=True, env={**os.environ, "PATH": str(bin_dir)})
+    assert done.returncode != 0
+
+
 def test_every_dependency_kind_of_the_check_is_a_trigger():
     from backend.cavr.local_check import UNSUPPORTED, dependency_kind
     assert all(dependency_kind(name) for name in DEPENDENCY_FILES)
@@ -287,15 +382,25 @@ def test_a_deleted_or_renamed_dependency_file_is_checked_too(clone, bin_dir):
     assert git(clone, "commit", "-q", "-m", "x", check=False, PATH=str(bin_dir)).returncode != 0
 
 
-@pytest.mark.parametrize("code, passes, words", [(0, True, ""), (1, False, "rejected or not allowed"), (2, False, "could not decide"),
-                                                 (139, False, "exit 139"), (127, False, "exit 127")])
-def test_the_exit_code_of_asent_check_decides(clone, bin_dir, code, passes, words):
+@pytest.mark.parametrize("code, text, passes, words", [
+    (0, "CAVR check: VERIFIED", True, ""), (1, "CAVR check: BLOCK", False, "rejected or not allowed"),
+    (2, "CAVR check: UNRESOLVED", False, "could not decide"), (2, "usage: asent", False, "could not run (exit 2"),
+    (139, "", False, "exit 139"), (127, "", False, "exit 127")])
+def test_the_exit_code_of_asent_check_decides(clone, bin_dir, code, text, passes, words):
     install(clone)
-    stand_in(bin_dir, code)
+    stand_in(bin_dir, code, text)
     before = count(clone)
     done = commit(clone, {"requirements.txt": "x==1\n"}, bin_dir)
     assert (done.returncode == 0, count(clone) - before) == (passes, int(passes)) and words in done.stderr
     assert (bin_dir / "argv").read_text() == "check --staged\n"
+
+
+def test_an_asent_that_cannot_run_the_check_does_not_block_other_commits(clone, bin_dir):
+    install(clone)
+    stand_in(bin_dir, 2, "usage: asent: error: invalid choice: check")
+    git(clone, "add", "-A")
+    git(clone, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "hooks")
+    assert commit(clone, {"app/x.py": "x = 1\n"}, bin_dir).returncode == 0
 
 
 def test_no_verify_skips_it_on_purpose(clone, bin_dir):
@@ -344,6 +449,44 @@ def test_the_real_check_passes_a_pyproject_change_outside_the_dependencies(clone
     assert done.returncode != 0 and "PYPROJECT_NOT_VERIFIED" in done.stderr
 
 
+def test_a_verified_dependency_commit_goes_through_the_real_check(clone, real_asent, tmp_path):
+    """The real check with the recorded registry, and the real hook: VERIFIED is a commit."""
+    from test_cavr_support import PIN_VERSION, World
+    from test_cavr_check_cli import write_settings_module
+    (tmp_path / "w").mkdir()
+    world = World(tmp_path / "w")
+    write_settings_module(real_asent / "asent", tmp_path, world)
+    install(clone)
+    before = count(clone)
+    done = commit(clone, {"requirements.txt": f"pypdf=={PIN_VERSION}\n"}, real_asent)
+    assert done.returncode == 0, done.stderr
+    assert count(clone) == before + 1
+    assert commit(clone, {"requirements.txt": f"pypdf=={PIN_VERSION}\nleft-pad==1.0\n"}, real_asent).returncode != 0
+
+
+def test_a_configured_requirements_file_is_checked_by_the_real_hook(tmp_path, real_asent):
+    files_ = cavr_files(requirements="# none\n")
+    document = json.loads(files_[".asent/config.json"])
+    document["modules"]["CAVR"]["requirements_files"] = ["deps/prod.txt"]
+    _, clone = published(tmp_path, {**files_, ".asent/config.json": json.dumps(document), "deps/prod.txt": "# none\n"})
+    install(clone)
+    done = commit(clone, {"deps/prod.txt": "left-pad==1.0\n"}, real_asent)
+    assert done.returncode != 0 and "deps/prod.txt:1: left-pad==1.0: BLOCK" in done.stderr
+
+
+def test_a_merge_runs_the_check(clone, real_asent):
+    install(clone)
+    git(clone, "add", "-A")
+    git(clone, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "hooks")
+    git(clone, "checkout", "-q", "-b", "side")
+    (clone / "requirements.txt").write_text("left-pad==1.0\n")
+    git(clone, "add", "-A")
+    git(clone, "commit", "-q", "--no-verify", "-m", "side")
+    git(clone, "checkout", "-q", "main")
+    merge = git(clone, "merge", "-q", "--no-ff", "-m", "merge", "side", check=False, PATH=str(real_asent))
+    assert merge.returncode != 0 and "NOT_ON_ALLOWLIST" in merge.stderr + merge.stdout
+
+
 def test_in_a_linked_worktree(clone, real_asent, tmp_path):
     install(clone)
     git(clone, "add", "-A")
@@ -365,7 +508,7 @@ def test_the_script_is_posix_sh():
 def test_cli(clone, capsys):
     assert cli.main(["git-hooks", "install", "--repository", str(clone)]) == 0
     out = capsys.readouterr().out
-    assert ".githooks/pre-commit: written" in out and "core.hooksPath: set to .githooks" in out
+    assert ".githooks/pre-commit: written" in out and ".githooks/pre-merge-commit: written" in out and "core.hooksPath: set to .githooks" in out
     assert cli.main(["git-hooks", "install", "--auto", "--json", "--repository", str(clone)]) == 0
     assert json.loads(capsys.readouterr().out)["hooks_path"] == "already"
     assert cli.main(["git-hooks", "uninstall", "--keep-files", "--json", "--repository", str(clone)]) == 0

@@ -152,10 +152,10 @@ def _read_settings(path: Path):
         return "", {}
     if not path.is_file():
         raise HookInstallError(f"{SETTINGS_RELATIVE} is not a regular file")
-    text = path.read_text(encoding="utf-8")
     try:
+        text = path.read_text(encoding="utf-8")
         settings = json.loads(text) if text.strip() else {}
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError
         raise HookInstallError(f"{SETTINGS_RELATIVE} is not valid JSON ({exc}); fix it first, nothing was written") from None
     if not isinstance(settings, dict):
         raise HookInstallError(f"{SETTINGS_RELATIVE} is not a JSON object; nothing was written")
@@ -207,6 +207,9 @@ def _result(root, settings_path, script_path, old_text, new_text, script_change)
 
 
 def _write(path: Path, text: str, mode: int):
+    """Write atomically; an existing file keeps its own mode (the executable bits of `mode` are added)."""
+    if path.exists():
+        mode = (path.stat().st_mode & 0o777) | (mode & 0o111)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     temporary.write_text(text, encoding="utf-8")

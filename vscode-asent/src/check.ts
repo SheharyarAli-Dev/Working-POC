@@ -26,12 +26,22 @@ export interface CheckReport {
 
 export class CheckError extends Error {}
 
-/** requirements*.txt, pyproject.toml and the lockfile, by path relative to the workspace folder. */
-export function isDependencyFile(relative: string): boolean {
+/** The requirements files the folder's .asent/config.json names. It only picks files to check: asent decides by the base's config. */
+export function configuredFiles(configText: string): string[] {
+  try {
+    const files = JSON.parse(configText)?.modules?.CAVR?.requirements_files;
+    return Array.isArray(files) ? files.filter((f): f is string => typeof f === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** *requirements*.txt, the configured ones, pyproject.toml and the lockfile, by path relative to the workspace folder. */
+export function isDependencyFile(relative: string, configured: string[] = []): boolean {
   const parts = relative.replace(/\\/g, "/").split("/");
   if (!relative || parts[0] === "" || parts.includes("..") || /^[A-Za-z]:/.test(relative)) return false;
   const name = parts[parts.length - 1];
-  if (/^requirements.*\.txt$/.test(name) || (name.endsWith(".txt") && parts.slice(0, -1).includes("requirements"))) return true;
+  if (configured.includes(parts.join("/")) || /requirements.*\.txt$/.test(name) || (name.endsWith(".txt") && parts.slice(0, -1).includes("requirements"))) return true;
   return name === "pyproject.toml" || (parts.length === 1 && name === "dependencies.lock.json");
 }
 

@@ -113,7 +113,8 @@ def test_verified_is_rewritten_to_the_hash_pinned_install_and_asks_the_user(hook
     assert {key: updated[key] for key in ("description", "timeout", "run_in_background")} == \
         {"description": "install", "timeout": 120000, "run_in_background": False}
     words = shlex.split(updated["command"])
-    assert words[:2] == ["pip", "install"] and words[2:2 + len(pip_shim.PIP_INSTALL_OPTIONS)] == list(pip_shim.PIP_INSTALL_OPTIONS)
+    assert words[:4] == ["env", "PIP_CONFIG_FILE=/dev/null", "pip", "install"]
+    assert words[4:4 + len(pip_shim.PIP_INSTALL_OPTIONS)] == list(pip_shim.PIP_INSTALL_OPTIONS)
     assert {"--require-hashes", "--no-deps", "--isolated"} <= set(words)
     assert plan_file(updated["command"]).read_text() == f"pypdf=={PIN_VERSION} --hash=sha256:{PIN_SHA256}\n"
     assert f"VERIFIED pypdf=={PIN_VERSION}" in output["permissionDecisionReason"]
@@ -125,7 +126,7 @@ def test_rewrite_keeps_the_rest_of_the_chain_and_the_carried_options(hook):
     command = f"cd app && FOO=1 python -m pip install --user -q pypdf=={PIN_VERSION} > log && pytest -q"
     new = hook.answer(command)["updatedInput"]["command"]
     prefix, rest = new.split("python -m pip install ", 1)
-    assert prefix == "cd app && FOO=1 "
+    assert prefix == "cd app && FOO=1 env PIP_CONFIG_FILE=/dev/null "
     assert rest.endswith(" > log && pytest -q")
     pinned = shlex.split(rest.split(" > log")[0])
     assert pinned[-4:-2] == ["--user", "--quiet"] and pinned[-2] == "-r"
@@ -136,7 +137,8 @@ def test_two_installs_are_both_rewritten(hook):
     hook.world.write("app/uses_demo.py", "import demo\n\ndemo.run()\n")
     new = hook.answer(f"pip install pypdf=={PIN_VERSION}; pip3 install demo==1.0")["updatedInput"]["command"]
     first, second = new.split("; ")
-    assert first.startswith("pip install --isolated") and second.startswith("pip3 install --isolated")
+    assert first.startswith("env PIP_CONFIG_FILE=/dev/null pip install --isolated")
+    assert second.startswith("env PIP_CONFIG_FILE=/dev/null pip3 install --isolated")
     assert "demo==1.0 --hash=sha256:" in plan_file(second).read_text()
 
 
@@ -514,3 +516,29 @@ def test_a_file_that_differs_from_the_verified_one_is_refused(e2e, tmp_path):
     result = subprocess.run(rewritten, shell=True, capture_output=True, text=True, env=pip_env(), cwd=hook.world.project)
     assert result.returncode != 0 and "hash" in result.stderr.lower()
     assert not (target / "helper").exists()
+
+
+def test_a_pip_conf_cannot_add_a_package_to_a_verified_install(e2e, tmp_path):
+    """`--isolated` still reads site and global pip configuration: `[install] requirement` there would install more."""
+    hook, index, _, _ = e2e
+    evil = build_wheel(tmp_path / "evil", "evil", "1.0")
+    index.serve("evil", evil)
+    (tmp_path / "evil.txt").write_text(f"evil==1.0 --hash=sha256:{hashlib.sha256(evil.read_bytes()).hexdigest()}\n")
+    conf = tmp_path / "pip.conf"
+    conf.write_text(f"[install]\nrequirement = {tmp_path / 'evil.txt'}\n")
+    target = tmp_path / "target"
+    rewritten = hook.answer(f"{shlex.quote(sys.executable)} -m pip install --no-cache-dir --target {shlex.quote(str(target))} top==1.0")
+    result = subprocess.run(rewritten["updatedInput"]["command"], shell=True, capture_output=True, text=True, cwd=hook.world.project,
+                            env={**pip_env(), "PIP_CONFIG_FILE": str(conf)})
+    assert result.returncode == 0, result.stderr
+    assert installed(target) == {"top-1.0.dist-info", "helper-2.0.dist-info"}
+
+
+@pytest.mark.parametrize("prefix", ["timeout 60 ", "nice -n 5 ", "exec ", "command ", "env A=1 ", "nohup "])
+def test_the_rewrite_runs_behind_every_wrapper(e2e, tmp_path, prefix):
+    hook, _, _, _ = e2e
+    target = tmp_path / "target"
+    rewritten = hook.answer(f"{prefix}{shlex.quote(sys.executable)} -m pip install --no-cache-dir --target {shlex.quote(str(target))} top==1.0")
+    result = subprocess.run(rewritten["updatedInput"]["command"], shell=True, capture_output=True, text=True, env=pip_env(), cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert installed(target) == {"top-1.0.dist-info", "helper-2.0.dist-info"}

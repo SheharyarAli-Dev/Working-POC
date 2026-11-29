@@ -8,11 +8,12 @@
 
 What is compared, per kind of file (`dependency_kind`):
 
-    requirements*.txt      the edit base -> working tree (staged: HEAD -> index): only added or changed lines are
-                           verified, as the gate's verify "changed" does (manifest_parser.capture_requirements_edit)
+    *requirements*.txt,    the edit base -> working tree (staged: HEAD -> index): only added or changed lines are
+    and the base config's  verified, as the gate's verify "changed" does
+    requirements_files     (manifest_parser.capture_requirements_edit)
     dependencies.lock.json a change re-checks every line of the base config's requirements files
-    pyproject.toml         a changed dependency table (`DEPENDENCY_TABLES`) is UNRESOLVED: CAVR does not verify
-                           pyproject dependencies (as in the gate); a change to other tables is nothing
+    pyproject.toml         UNRESOLVED when anything changed outside what is known to name no dependency
+                           (`HARMLESS_TOOLS`, `HARMLESS_PROJECT_KEYS`): CAVR does not verify pyproject dependencies
     poetry.lock, uv.lock,  a change is UNRESOLVED: not verified by CAVR
     Pipfile, setup.py, ...
 
@@ -42,10 +43,13 @@ LOCKFILE = "dependencies.lock.json"
 UNSUPPORTED = {"poetry.lock", "uv.lock", "pdm.lock", "Pipfile", "Pipfile.lock", "setup.py", "setup.cfg"}
 ORDER = ("REJECTED", "BLOCK", "UNRESOLVED", "VERIFIED")
 EXIT_CODES = {"VERIFIED": 0, "REJECTED": 1, "BLOCK": 1, "UNRESOLVED": 2}
-# Tables of pyproject.toml that name what is installed, or where from. `[tool.X]` ones are compared whole.
-PROJECT_KEYS = ("dependencies", "optional-dependencies", "dynamic")
-DEPENDENCY_TABLES = (("build-system",), ("dependency-groups",), ("tool", "poetry"), ("tool", "uv"), ("tool", "pdm"),
-                     ("tool", "hatch", "envs"), ("tool", "flit", "metadata"), ("tool", "setuptools", "dynamic"))
+# What in pyproject.toml is known to name no dependency. Everything else counts, also a table nobody knew when this was
+# written: a changed unknown table is UNRESOLVED, never VERIFIED.
+HARMLESS_PROJECT_KEYS = {"name", "version", "description", "readme", "license", "license-files", "authors", "maintainers", "keywords",
+                         "classifiers", "urls", "scripts", "gui-scripts", "entry-points", "requires-python"}
+HARMLESS_TOOLS = {"ruff", "pytest", "mypy", "black", "isort", "coverage", "pylint", "flake8", "pyright", "basedpyright", "bandit",
+                  "codespell", "towncrier", "commitizen", "semantic_release", "bumpversion", "vulture", "interrogate",
+                  "pydocstyle", "typos", "autopep8", "yapf", "docformatter"}
 MAX_FILE_BYTES = 1_000_000
 GIT_TIMEOUT = 60
 
@@ -57,7 +61,7 @@ class CheckError(Exception):
 def dependency_kind(name: str) -> str | None:
     """"requirements", "pyproject", "lockfile" or "unsupported" for a repository-relative path; None for other files."""
     path = PurePosixPath(name)
-    if fnmatch.fnmatchcase(path.name, "requirements*.txt") or (path.suffix == ".txt" and "requirements" in path.parts[:-1]):
+    if fnmatch.fnmatchcase(path.name, "*requirements*.txt") or (path.suffix == ".txt" and "requirements" in path.parts[:-1]):
         return "requirements"
     if path.name == "pyproject.toml":
         return "pyproject"
@@ -66,8 +70,9 @@ def dependency_kind(name: str) -> str | None:
     return "unsupported" if path.name in UNSUPPORTED else None
 
 
-def check(start, files=None, staged: bool = False, settings=None, deadline: float = DEADLINE_SECONDS) -> dict:
+def check(start, files=None, staged: bool = False, settings=None, deadline: float | None = None) -> dict:
     """The report of one check. Never raises."""
+    deadline = DEADLINE_SECONDS if deadline is None else deadline
     settings = {**SETTINGS, **(settings or {})}
     started = CLOCK()
     report = {"schema": SCHEMA, "mode": "staged" if staged else "working-tree", "status": "UNRESOLVED", "exit_code": 2,
@@ -113,30 +118,37 @@ def _check(start: Path, files, staged: bool, settings: dict, started: float, dea
         raise CheckError(f"{start} is not inside a git repository")
     top = top.resolve()
     report["repository"] = str(top)
-    asked = None if files is None else [_asked(top, start, name) for name in files]
     policy = (settings["policy_reader"] or read_base_policy)(top)
     report["base"] = policy.get("base")
-    head = _git(top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).decode().strip() if staged else None
+    configured = set(policy.get("requirements_files") or [])
+    kind = lambda name: "requirements" if name in configured else dependency_kind(name)
+    asked = None if files is None else [_asked(top, start, name, kind) for name in files]
     if staged:
+        head = _git(top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).decode().strip()
         before = head or _git(top, "hash-object", "-t", "tree", "--stdin", input=b"").decode().strip()
         changed = _names(_git(top, "diff-index", "--cached", "--name-only", "-z", "--no-renames", before))
-        names = [name for name in changed if dependency_kind(name) and (asked is None or name in asked)]
+        names = [name for name in changed if kind(name) and (asked is None or name in asked)]
     else:
         before = (policy.get("base") or {}).get("sha")
-        names = asked if asked is not None else _changed(top, before)
+        names = asked if asked is not None else _changed(top, before, kind)
+    for name in asked or []:
+        in_git = _git(top, "ls-files", "-z", "--", name) if staged else b""
+        in_base = _git(top, "ls-tree", "-z", "--full-tree", before, "--", name) if before else b""
+        if not in_git and not in_base and (staged or not os.path.lexists(top / name)):
+            raise CheckError(f"{name}: no such file, neither {'staged nor in HEAD' if staged else 'here nor in the base'}")
     report["files"] = []
     if not names:
         report.update(status="VERIFIED", exit_code=0, reasons=["no dependency file " + ("is staged" if staged else "changed")])
         return report
     if policy["result"] != "OK":
-        report["files"] = [_file(name, "UNRESOLVED", policy["rule"], policy["reason"]) for name in names]
+        report["files"] = [{**_file(name, "UNRESOLVED", policy["rule"], policy["reason"]), "kind": kind(name)} for name in names]
     else:
         report["policy"] = policy["reason"]
         run = LocalRun(settings, started, deadline, what="check")
         with tempfile.TemporaryDirectory(prefix="asent-check-") as work:
             project = _index_export(top, Path(work)) if staged else top
             context = _Context(top, project, before, staged, policy, run, Path(work))
-            report["files"] = [context.file(name) for name in names]
+            report["files"] = [{**context.file(name, kind(name)), "kind": kind(name)} for name in names]
         report["time"] = run.time_line()
     statuses = [file["status"] for file in report["files"]]
     report["status"] = next(status for status in ORDER if status in statuses)
@@ -153,8 +165,7 @@ class _Context:
         self.policy, self.run, self.work = policy, run, work
         self.count = 0
 
-    def file(self, name: str) -> dict:
-        kind = dependency_kind(name)
+    def file(self, name: str, kind: str) -> dict:
         try:
             old, new = self.old(name), self.new(name)
         except CheckError as exc:
@@ -293,41 +304,43 @@ def _pyproject(name, old, new) -> dict:
     if not changed:
         return _file(name, "VERIFIED", "NO_DEPENDENCY_CHANGE", "no dependency table changed")
     return _file(name, "UNRESOLVED", "PYPROJECT_NOT_VERIFIED",
-                 "a dependency table changed, and CAVR does not verify pyproject dependencies; list the exact pins in "
-                 "a requirements file")
+                 "a table that can name dependencies changed, and CAVR does not verify pyproject dependencies; list the "
+                 "exact pins in a requirements file")
 
 
-def _dependency_tables(document: dict) -> list:
-    project = document.get("project") or {}
-    found = [[key, project.get(key)] for key in PROJECT_KEYS]
-    for path in DEPENDENCY_TABLES:
-        value = document
-        for key in path:
-            value = value.get(key) if isinstance(value, dict) else None
-        found.append([path, value])
-    return found
+def _dependency_tables(document: dict) -> dict:
+    """`document` without what is known to name no dependency."""
+    left = {}
+    for key, value in document.items():
+        if key == "project" and isinstance(value, dict):
+            value = {name: item for name, item in value.items() if name not in HARMLESS_PROJECT_KEYS}
+        elif key == "tool" and isinstance(value, dict):
+            value = {name: item for name, item in value.items() if name not in HARMLESS_TOOLS}
+        if value not in ({}, None):
+            left[key] = value
+    return left
 
 
-def _asked(top: Path, start: Path, name) -> str:
+def _asked(top: Path, start: Path, name, kind) -> str:
     path = Path(os.path.normpath(start / str(name)))
     try:
         relative = path.relative_to(top).as_posix()
     except ValueError:
         raise CheckError(f"{name} is not inside the repository {top}") from None
-    if dependency_kind(relative) is None:
-        raise CheckError(f"{relative} is not a dependency file CAVR checks (requirements*.txt, pyproject.toml, "
+    if kind(relative) is None:
+        raise CheckError(f"{relative} is not a dependency file CAVR checks (*requirements*.txt, the configured ones, pyproject.toml, "
                          f"{LOCKFILE}, {', '.join(sorted(UNSUPPORTED))})")
     return relative
 
 
-def _changed(top: Path, base_sha: str | None) -> list[str]:
+def _changed(top: Path, base_sha: str | None, kind) -> list[str]:
     """Dependency files that differ from the base, and untracked ones; without a base, every dependency file."""
-    names = _names(_git(top, "ls-files", "-z", "--others", "--exclude-standard"))
+    names = _names(_git(top, "ls-files", "-z", "--others", "--exclude-standard", user_config=True))  # with global excludes
     if base_sha:
         names += _names(_git(top, "diff-index", "--name-only", "-z", "--no-renames", "--ignore-submodules", base_sha))
     else:
         names += _names(_git(top, "ls-files", "-z"))
-    return sorted({name for name in names if dependency_kind(name)})
+    return sorted({name for name in names if kind(name)})
 
 
 def _index_export(top: Path, work: Path) -> Path:
@@ -343,10 +356,13 @@ def _names(output: bytes) -> list[str]:
     return [item.decode("utf-8", "surrogateescape") for item in output.split(b"\0") if item]
 
 
-def _git(cwd, *args, input=None, check=True) -> bytes:
+def _git(cwd, *args, input=None, check=True, user_config=False) -> bytes:
     """git's stdout. No hooks, fsmonitor, system or global config, prompts or replace objects; paths are literal."""
     env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
            "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    if user_config:
+        del env["GIT_CONFIG_NOSYSTEM"], env["GIT_CONFIG_GLOBAL"]
+        env.update({name: os.environ[name] for name in ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL") if name in os.environ})
     try:
         done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=cwd,
                               env=env, input=input, capture_output=True, timeout=GIT_TIMEOUT)

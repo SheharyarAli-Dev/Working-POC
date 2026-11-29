@@ -21,6 +21,11 @@ describe("git hooks", () => {
     assert.strictEqual(notice.undo, "Don't show again");
     assert.ok(notice.details.some((line) => line.includes('sh "$(git rev-parse --show-toplevel)/.githooks/pre-commit" || exit 1')));
   });
+  it("not-executable: says that commits are not checked", () => {
+    const notice = gitHooksNotice(readGitHooks({ hooks_path: "not-executable", line: null, existing: null }))!;
+    assert.match(notice.text, /commits are not checked/);
+    assert.strictEqual(notice.undo, "Don't show again");
+  });
   for (const state of ["already", "connected", "opted-out", "not-ours"]) {
     it(`${state}: no notice`, () => assert.strictEqual(gitHooksNotice(readGitHooks({ hooks_path: state, line: null, existing: null })), null));
   }

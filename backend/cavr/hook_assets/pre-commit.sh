@@ -1,34 +1,43 @@
 #!/bin/sh
-# ASENT CAVR check of staged dependency files (git pre-commit hook).
+# ASENT CAVR check of staged dependency files (git pre-commit and pre-merge-commit hook).
 # Written by `asent init` or `asent git-hooks install`; removed by `asent git-hooks uninstall`.
 # asent-pre-commit-version: 1
 #
-# Fail closed. Nothing happens when no dependency file is staged. Otherwise `asent check --staged` decides: exit 0
-# VERIFIED lets the commit through; anything else, also asent missing or failing, blocks it. A commit can skip this on
-# purpose (git commit --no-verify); the required `asent gate` check on the pull request cannot be skipped that way.
+# Fail closed. `asent check --staged` decides: exit 0 VERIFIED (also when no dependency file is staged) lets the commit
+# through, anything else blocks it. When asent is missing or cannot run the check, a commit is blocked if a staged name
+# looks like a dependency file. A commit can skip this on purpose (git commit --no-verify); the required `asent gate`
+# check on the pull request cannot be skipped that way.
 # ASENT_BIN may name the asent executable (default: `asent` on PATH).
 
-staged=$(git -c core.quotePath=false diff --cached --name-only --no-renames --no-ext-diff) || {
-  echo "ASENT blocked this commit (fail-closed): the staged files could not be listed." >&2
-  exit 1
-}
-dependency='(^|/)(requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pdm\.lock|Pipfile|Pipfile\.lock|setup\.py|setup\.cfg)"?$|(^|/)"?requirements/(.*/)?[^/]*\.txt"?$|^dependencies\.lock\.json$'
-printf '%s\n' "$staged" | grep -Eq "$dependency" || exit 0
-
 asent="${ASENT_BIN:-asent}"
-if ! command -v "$asent" >/dev/null 2>&1; then
-  cat >&2 <<'MESSAGE'
-ASENT blocked this commit (fail-closed): dependency files are staged and the asent command is not installed, so CAVR cannot check them.
-Install ASENT, then commit again:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC
+if command -v "$asent" >/dev/null 2>&1; then
+  output=$("$asent" check --staged 2>&1)
+  status=$?
+  [ "$status" -eq 0 ] && exit 0
+  case "$output" in
+    "CAVR check: "*)
+      printf '%s\n' "$output" >&2
+      if [ "$status" -eq 1 ]; then
+        echo "ASENT blocked this commit: a staged dependency is rejected or not allowed (see above)." >&2
+      else
+        echo "ASENT blocked this commit (fail-closed): CAVR could not decide (see above)." >&2
+      fi
+      exit 1 ;;
+  esac
+  why="\`$asent check --staged\` could not run (exit $status; an older asent needs upgrading)"
+else
+  why="the asent command is not installed"
+fi
+
+# Without an answer from asent: one name per line (NUL-separated, so git quotes nothing). If git fails, a name that
+# matches is printed instead, so that the commit is blocked.
+staged=$({ git diff --cached --name-only --no-renames --no-ext-diff -z || printf 'requirements.txt'; } | LC_ALL=C tr '\000' '\n') || staged=requirements.txt
+dependency='(^|/)([^/]*requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pdm\.lock|Pipfile|Pipfile\.lock|setup\.py|setup\.cfg)$|(^|/)requirements/(.*/)?[^/]*\.txt$|^dependencies\.lock\.json$'
+printf '%s\n' "$staged" | LC_ALL=C grep -Eq "$dependency"
+[ "$?" -eq 1 ] && exit 0 # grep says 1 only for "no line matches"; an error is not a pass
+cat >&2 <<MESSAGE
+ASENT blocked this commit (fail-closed): dependency files are staged and $why, so CAVR cannot check them.
+Install or upgrade ASENT, then commit again:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC
 (or set ASENT_BIN to the asent executable).
 MESSAGE
-  exit 1
-fi
-"$asent" check --staged >&2
-status=$?
-[ "$status" -eq 0 ] && exit 0
-case "$status" in
-  1) echo "ASENT blocked this commit: a staged dependency is rejected or not allowed (see above)." >&2 ;;
-  *) echo "ASENT blocked this commit (fail-closed): CAVR could not decide, or asent could not run the check (exit $status; an older asent needs upgrading)." >&2 ;;
-esac
 exit 1

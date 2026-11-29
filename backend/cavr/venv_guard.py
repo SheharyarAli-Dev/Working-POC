@@ -62,7 +62,7 @@ def check(stdin, stdout, settings=None, deadline: float = DEADLINE_SECONDS) -> i
 
 def answer(payload, settings=None, deadline: float = DEADLINE_SECONDS) -> dict:
     """The decision for one command. Never raises."""
-    from backend.cavr.agent_hook import decide
+    from backend.cavr.agent_hook import NO_PIP_CONFIG, decide
     settings = {**SETTINGS, **(settings or {})}
     started = CLOCK()
     try:
@@ -78,7 +78,7 @@ def answer(payload, settings=None, deadline: float = DEADLINE_SECONDS) -> dict:
     if not installs:
         return {"decision": "allow"}
     kind, value = bounded(lambda: decide(installs, command, "Bash", {"command": command}, Path(cwd), settings, started,
-                                         deadline, policy_start=Path(project)), deadline)
+                                         deadline, policy_start=Path(project), what="guard"), deadline)
     if kind == "late":
         return _blocked(f"CAVR did not finish within {deadline:g} s (the guard's deadline)")
     if kind == "error":
@@ -87,9 +87,10 @@ def answer(payload, settings=None, deadline: float = DEADLINE_SECONDS) -> dict:
         return {"decision": "block", "message": "\n".join(value["lines"])}
     output = value["output"]["hookSpecificOutput"]
     words = shlex.split(output["updatedInput"]["command"])
-    if tool != "pip" or words[:2] != ["pip", "install"]:
+    start = [*shlex.split(NO_PIP_CONFIG), "pip", "install"]  # the guard sets PIP_CONFIG_FILE itself
+    if tool != "pip" or words[:len(start)] != start:
         return _blocked("the rewritten command is not a pip install")
-    return {"decision": "run", "argv": words[1:], "message": output["additionalContext"]}
+    return {"decision": "run", "argv": words[len(start) - 1:], "message": output["additionalContext"]}
 
 
 def _blocked(why: str) -> dict:

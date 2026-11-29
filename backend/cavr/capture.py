@@ -69,7 +69,7 @@ FLAG_OPTIONS = {
 # Options that take a value. `--requirement`, `--constraint` and `--hash` get special handling.
 VALUE_OPTIONS = {
     "--requirement", "--constraint", "--hash", "--target", "--config-settings", "--log", "--proxy",
-    "--retries", "--timeout", "--exists-action", "--cache-dir", "--cert", "--client-cert", "--root",
+    "--retries", "--resume-retries", "--timeout", "--exists-action", "--cache-dir", "--cert", "--client-cert", "--root",
     "--prefix", "--src", "--upgrade-strategy", "--progress-bar", "--root-user-action", "--report",
     "--global-option", "--only-binary", "--use-feature", "--use-deprecated", "--python",
     "--keyring-provider", "--platform", "--python-version", "--implementation", "--abi",

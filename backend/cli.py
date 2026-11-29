@@ -110,17 +110,24 @@ def is_top_level(path):
     return top is not None and top.resolve()==root
 
 def print_git_hooks(result):
-    print(f"{result['file']}: {result['file_change']}")
+    for name,change in result['files'].items():print(f'{name}: {change}')
+    if result['note']:print('note: '+result['note'])
     state=result['hooks_path']
     if state=='set':print('core.hooksPath: set to .githooks for this repository. Commit .githooks/ so clones have it too.')
     elif state=='kept-existing':
         print(f"core.hooksPath: not changed, because it would switch off other hooks ({result['existing']}).")
         print('To run the check, add this line to your existing pre-commit hook:')
         print('  '+result['line'])
+    elif state=='other-hooks':
+        print(f"core.hooksPath: not set, because git would then also run other hooks ({result['existing']}).")
+        print('Read them first; to switch them on together with the check:')
+        print('  '+result['line'])
     else:print(f'core.hooksPath: {state}')
 
 def git_hooks_command(args):
     from backend.cavr import git_hooks
+    from backend.cavr.local_run import clean_git_environment
+    clean_git_environment()
     repository=Path(args.repository) if args.repository else Path.cwd()
     try:
         if args.git_hooks_action=='install':result=git_hooks.install(repository,auto=args.auto)
@@ -140,12 +147,17 @@ def print_guard(result,action):
         return
     for name,state in result['files'].items():print(f'{name}: {state}')
     if action=='install':
-        print('venv guard: pip in this environment (and uv, poetry while it is activated) asks CAVR before it installs; '
-              'VERIFIED installs are hash-pinned, everything else is blocked, also without asent.')
+        own=[name for name,state in result['files'].items() if state=='kept-foreign']
+        print('venv guard: pip in this environment'+(' (and uv, poetry while it is activated)' if not own else '')+
+              ' asks CAVR before it installs; VERIFIED installs are hash-pinned, everything else is blocked, also without asent.')
+        if own:print('Not guarded, because the environment has its own: '+', '.join(own))
 
 def guard_command(args):
     from backend.cavr import venv_guard
-    if args.guard_action=='check':return venv_guard.check(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout)
+    if args.guard_action=='check':
+        from backend.cavr.local_run import clean_git_environment
+        clean_git_environment()
+        return venv_guard.check(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout)
     repository=Path(args.repository) if args.repository else repository_top()
     try:result=(venv_guard.install if args.guard_action=='install' else venv_guard.uninstall)(repository,args.venv)
     except venv_guard.GuardError as e:
@@ -175,6 +187,8 @@ def print_hook(result,action):
 def hook_command(args):
     if args.hook_action=='claude-code':
         from backend.cavr import agent_hook
+        from backend.cavr.local_run import clean_git_environment
+        clean_git_environment()
         return agent_hook.main(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout,sys.stderr)
     from backend.cavr.agent_hook_install import HookInstallError,install,uninstall
     repository=Path(args.repository) if args.repository else repository_top()
@@ -230,9 +244,11 @@ def report_command(args):
 
 def check_command(args):
     from backend.cavr.local_check import check,render
+    from backend.cavr.local_run import clean_git_environment
+    clean_git_environment(keep_index=args.staged)
+    out=sys.stdout  # a late check thread may still have stdout redirected
     report=check(Path(args.repository) if args.repository else Path.cwd(),args.files or None,staged=args.staged)
-    if args.json:emit_json(report)
-    else:print(render(report),end='')
+    print(json.dumps(report,indent=2,default=str)+'\n' if args.json else render(report),end='',file=out)
     return report['exit_code']
 
 def dashboard_port(text):

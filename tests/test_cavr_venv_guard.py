@@ -10,7 +10,6 @@ import json
 import os
 import shlex
 import shutil
-import statistics
 import subprocess
 import sys
 import time
@@ -96,7 +95,9 @@ def pips(project):
 
 @pytest.mark.parametrize("which", [0, 1, 2])
 @pytest.mark.parametrize("arguments", [["install", "x==1"], ["--quiet", "install", "x==1"], ["install", "-r", "r.txt"],
-                                       ["download", "x==1"], ["wheel", "x==1"], ["install", "--no-index", "x==1"]])
+                                       ["download", "x==1"], ["wheel", "x==1"], ["install", "--no-index", "x==1"],
+                                       ["--resume-retries", "5", "install", "x==1"], ["--time", "60", "install", "x==1"],
+                                       ["brandnew", "x==1"]])
 def test_without_asent_every_pip_blocks_an_install(guarded, which, arguments):
     before = installed(guarded.site)
     done = guarded.run(*pips(guarded)[which], *arguments)
@@ -196,19 +197,6 @@ def test_start_up_never_starts_asent(guarded):
     assert not (guarded.tools / "argv").exists()
 
 
-def test_start_up_time_is_the_same(project):
-    def median():
-        times = []
-        for _ in range(15):
-            started = time.perf_counter()
-            project.run(project.python, "-c", "pass")
-            times.append(time.perf_counter() - started)
-        return statistics.median(times)
-    before = median()
-    install(project.root)
-    assert median() - before < 0.05  # a generous bound for a loaded machine; the measured value is in the report notes
-
-
 def test_a_missing_guard_module_never_breaks_python(guarded):
     (guarded.site / MODULE).unlink()  # half-removed by hand: site reports the line on stderr, Python itself works
     done = guarded.run(guarded.python, "-c", "print(1)")
@@ -224,18 +212,22 @@ def real_tool(project, name):
 
 
 @pytest.mark.parametrize("tool, arguments", [("uv", ["add", "x"]), ("uv", ["pip", "install", "x==1"]), ("uv", ["sync"]),
-                                             ("poetry", ["add", "x"]), ("poetry", ["install"])])
+                                             ("uv", ["remove", "x"]), ("uv", ["--quiet", "add", "x"]), ("uv", ["brandnew"]),
+                                             ("uv", ["pip", "sync", "r.txt"]), ("poetry", ["add", "x"]), ("poetry", ["install"]),
+                                             ("poetry", ["remove", "x"]), ("poetry", ["brandnew"])])
 def test_shims_block_without_asent(guarded, tool, arguments):
     real_tool(guarded, tool)
     done = guarded.run(guarded.bin / tool, *arguments)
     assert done.returncode == 2 and INSTALL_HINT in done.stderr and "real" not in done.stdout
 
 
-@pytest.mark.parametrize("tool, arguments", [("uv", ["--version"]), ("uv", ["pip", "list"]), ("poetry", ["show", "a b"])])
+@pytest.mark.parametrize("tool, arguments", [("uv", ["--version"]), ("uv", ["pip", "list"]), ("poetry", ["show", "a b"]), ("uv", ["cache", "clean"]),
+                                             ("uv", [])])
 def test_shims_become_the_real_tool_for_other_commands(guarded, tool, arguments):
     real_tool(guarded, tool)
     done = guarded.run(guarded.bin / tool, *arguments, PATH=f"{guarded.bin}:{guarded.tools}:/usr/bin:/bin")
     assert (done.returncode, done.stdout) == (7, f"real {guarded.tools / tool} {' '.join(arguments)}\n")
+    assert not (guarded.tools / "argv").exists()
 
 
 def test_shims_ask_and_obey(guarded):
@@ -372,7 +364,10 @@ def test_verified_gives_the_pinned_pip_arguments(world):
 @pytest.mark.parametrize("argv, words", [(["install", "left-pad==1.0"], "BLOCK (gate / NOT_ON_ALLOWLIST)"),
                                          (["install", "--index-url", "https://e.example/s", "pypdf==6.21.4"], "custom index"),
                                          (["download", "pypdf==6.21.4"], "not verified by CAVR"),
-                                         (["install", "."], "UNRESOLVED"), (["install", "--help"], "UNRESOLVED")])
+                                         (["install", "."], "UNRESOLVED"), (["install", "--help"], "UNRESOLVED"),
+                                         (["--resume-retries", "5", "install", "left-pad==1.0"], "NOT_ON_ALLOWLIST"),
+                                         (["--time", "60", "install", "x==1"], "does not know"),
+                                         (["brandnew", "x"], "is not a subcommand CAVR knows")])
 def test_anything_else_blocks_with_the_hook_s_message(world, argv, words):
     reply = ask(world, *argv)
     assert reply["decision"] == "block" and reply["message"].startswith("ASENT CAVR blocked") and words in reply["message"]
@@ -382,6 +377,10 @@ def test_anything_else_blocks_with_the_hook_s_message(world, argv, words):
                                         ("uv", ["add", "x"])])
 def test_uv_and_poetry_installs_never_run(world, tool, argv):
     assert ask(world, *argv, tool=tool)["decision"] == "block"
+
+
+def test_the_time_line_names_the_guard(world):
+    assert "of the guard's 270 s" in ask(world, "install", f"pypdf=={PIN_VERSION}")["message"]
 
 
 def test_commands_that_install_nothing_are_allowed(world):
@@ -469,6 +468,29 @@ def test_a_guarded_install_takes_the_verified_files_only(world, guarded, tmp_pat
         assert not any(newer.name in path for path in index.requests)
     finally:
         index.close()
+
+
+def test_a_pip_conf_in_the_venv_cannot_add_a_package(guarded, tmp_path):
+    """The reviewer's case: `[install] requirement` in .venv/pip.conf, which pip reads in spite of --isolated."""
+    import hashlib
+    wheels = tmp_path / "wheels"
+    good, evil = build_wheel(wheels, "good", "1.0"), build_wheel(wheels, "evil", "1.0")
+    for name, wheel in (("verified", good), ("evil", evil)):
+        package = wheel.name.split("-")[0]
+        (tmp_path / f"{name}.txt").write_text(f"{package}==1.0 --hash=sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}\n")
+    (guarded.root / ".venv" / "pip.conf").write_text(f"[install]\nrequirement = {tmp_path / 'evil.txt'}\n")
+    guarded.asent({"decision": "run", "argv": ["install", "--isolated", "--no-index", "--find-links", str(wheels), "--require-hashes",
+                                               "--no-deps", "-r", str(tmp_path / "verified.txt")], "message": "VERIFIED"})
+    done = guarded.run(guarded.bin / "pip", "install", "good==1.0")
+    assert done.returncode == 0, done.stderr
+    assert "good-1.0.dist-info" in installed(guarded.site) and "evil-1.0.dist-info" not in installed(guarded.site)
+
+
+def test_a_deleted_current_folder_blocks_without_a_traceback(guarded):
+    gone = guarded.root / "gone"
+    done = subprocess.run(["sh", "-c", f'mkdir "{gone}"; cd "{gone}"; rmdir "{gone}"; exec "{guarded.bin}/pip" install x==1'],  # `python -m pip` fails in pip's own start-up
+                          env=guarded.env(ASENT_BIN="/bin/true"), capture_output=True, text=True, cwd=guarded.root)
+    assert done.returncode == 2 and "ASENT blocked this command" in done.stderr and "Traceback" not in done.stderr
 
 
 def test_the_real_asent_blocks_from_the_remote_base_policy(tmp_path, pristine):

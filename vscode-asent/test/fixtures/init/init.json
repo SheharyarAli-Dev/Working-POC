@@ -28,11 +28,14 @@
   },
   "git_hooks": {
     "repository": "/workspace/project",
-    "file": ".githooks/pre-commit",
-    "file_change": "written",
+    "files": {
+      ".githooks/pre-commit": "written",
+      ".githooks/pre-merge-commit": "written"
+    },
     "hooks_path": "set",
     "existing": null,
-    "line": null
+    "line": null,
+    "note": null
   },
   "mcp": {
     "repository": "/workspace/project",

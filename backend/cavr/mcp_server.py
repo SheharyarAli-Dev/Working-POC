@@ -13,6 +13,8 @@ second requirement can get in. The result is `structuredContent` {status, rule, 
 deep, repair, policy, seconds} and the same JSON as text. Every verdict, also REJECTED, is a normal result; `isError` is
 only for arguments that cannot be used and internal failures, and neither is ever "VERIFIED".
 
+One request is answered at a time (a ping waits for a running check).
+
 The tool only informs: it installs nothing, and its answer is not a permission. Installing still goes through the hook,
 the venv guard and the pull request check.
 """
@@ -29,7 +31,7 @@ from packaging.version import InvalidVersion, Version
 from backend.cavr.local_run import CLOCK, DEADLINE_SECONDS, SETTINGS, LocalRun, bounded, evidence_lines
 from backend.config import VERSION
 
-PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")  # newest first
+PROTOCOL_VERSIONS = ("2025-06-18", "2024-11-05")  # newest first; 2025-03-26 would need JSON-RPC batches
 NAME = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,98}[A-Za-z0-9])?")  # PEP 508 names; a length limit of 100
 MAX_VERSION = 100
 MAX_MESSAGE_BYTES = 1_000_000
@@ -75,7 +77,7 @@ def serve(stdin, stdout, project, settings=None, deadline: float = DEADLINE_SECO
         else:
             reply = handle(line, project, settings, deadline)
         if reply is not None:
-            stdout.write(json.dumps(reply, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.write(json.dumps(reply).encode("ascii") + b"\n")
             stdout.flush()
 
 
@@ -163,7 +165,10 @@ def project_dir(environ=None) -> Path:
 
 
 def main() -> int:
+    from backend.cavr.local_run import clean_git_environment
+    clean_git_environment()
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    sys.stdout = sys.stderr  # for good: also a call that is late and still running can print nothing into the protocol
     try:
         return serve(stdin, stdout, project_dir())
     except (BrokenPipeError, KeyboardInterrupt):

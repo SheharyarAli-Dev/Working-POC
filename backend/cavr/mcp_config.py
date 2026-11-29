@@ -9,6 +9,9 @@ https://code.claude.com/docs/en/mcp (read 2026-11-28): project servers in `.mcp.
 the project's `.claude/settings.json` gives it in a trusted folder and "is ignored in an untrusted folder", so a clone
 that was never trusted still asks once. asent missing only means that the tool is not there: no install depends on it.
 
+The approval is by name: once "asent" is approved, a later commit that changes its command in `.mcp.json` is approved
+with it, so changes to that file are reviewed like code (README).
+
 A file that is not a JSON object, a wrong type, a symlink, or another server already called "asent" is refused before
 anything is written (`agent_hook_install.HookInstallError`). Writes are atomic; installing twice changes nothing.
 """
@@ -83,10 +86,10 @@ def _read(root: Path, relative: str):
         return "", {}
     if not path.is_file():
         raise HookInstallError(f"{relative} is not a regular file")
-    text = path.read_text(encoding="utf-8")
     try:
+        text = path.read_text(encoding="utf-8")
         value = json.loads(text) if text.strip() else {}
-    except json.JSONDecodeError as exc:
+    except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError
         raise HookInstallError(f"{relative} is not valid JSON ({exc}); fix it first, nothing was written") from None
     if not isinstance(value, dict):
         raise HookInstallError(f"{relative} is not a JSON object; nothing was written")

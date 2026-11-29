@@ -4,7 +4,7 @@
 # `asent_pip_guard.pth` imports this module at every start of this environment's Python, so it does as little as
 # possible: it puts one finder on sys.meta_path that answers for a single name, pip's `pip._internal.cli.main`, and
 # imports nothing. Only when pip itself is started is that module's `main` wrapped: a pip command that can install
-# (PIP_WATCHED) is first checked by `asent guard check`, the same check as the Claude Code hook. VERIFIED: pip runs the
+# (a PIP_WATCHED word, or no PIP_HARMLESS one) is first checked by `asent guard check`, the same check as the Claude Code hook. VERIFIED: pip runs the
 # hash-pinned install of exactly the verified files. Anything else, also asent missing or failing: pip exits 2 and
 # nothing is installed (fail closed). Every other pip command, and every Python that is not pip, is not affected.
 #
@@ -13,8 +13,13 @@
 import sys
 
 PIP_WATCHED = ("install", "download", "wheel", "lock")
-TOOL_WATCHED = {"uv": ("add", "sync", "run", "tool", "lock", "build", "publish", "install", "venv"),
-                "poetry": ("add", "install", "sync", "update", "lock", "self")}
+PIP_HARMLESS = ("uninstall", "freeze", "inspect", "list", "show", "check", "config", "search", "cache", "index", "hash",
+                "completion", "debug", "help")
+# What a shim passes on without asking: how the command must start. Everything else is asked about, also what is new.
+TOOL_HARMLESS = {"uv": (("--version",), ("-V",), ("--help",), ("-h",), ("help",), ("cache",), ("python",), ("init",),
+                        ("pip", "list"), ("pip", "show"), ("pip", "freeze"), ("pip", "check"), ("pip", "tree"), ("pip", "uninstall")),
+                 "poetry": (("--version",), ("-V",), ("--help",), ("-h",), ("help",), ("about",), ("check",), ("config",),
+                            ("env",), ("init",), ("list",), ("new",), ("search",), ("show",), ("source",), ("version",))}
 TARGET = "pip._internal.cli.main"
 TIMEOUT_SECONDS = 300  # `asent guard check` answers within its own 270 s deadline
 INSTALL_HINT = ("Install or upgrade ASENT, then retry:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC\n"
@@ -55,12 +60,16 @@ class GuardedLoader:
 def guarded(original):
     def main(args=None):
         argv = list(sys.argv[1:] if args is None else args)
-        if not any(word in PIP_WATCHED for word in argv):
+        harmless = any(word in PIP_HARMLESS for word in argv) or all(word.startswith("-") for word in argv)
+        if harmless and not any(word in PIP_WATCHED for word in argv):
             return original(argv)
         answer = ask("pip", argv)
         if answer["decision"] == "allow":
             return original(argv)
         if answer["decision"] == "run":
+            import os
+            # pip's --isolated still reads the global and this environment's pip.conf, which could add a requirement.
+            os.environ["PIP_CONFIG_FILE"] = os.devnull
             if answer.get("message"):
                 sys.stderr.write(answer["message"] + "\n")
             return original(answer["argv"])
@@ -79,9 +88,9 @@ def ask(tool, argv):
     asent = shutil.which(os.environ.get("ASENT_BIN") or "asent")
     if asent is None:
         return _block("the asent command is not installed (not found on PATH)")
-    payload = {"tool": tool, "argv": argv, "cwd": os.getcwd(), "project": os.path.dirname(os.path.abspath(sys.prefix))}
     env = {key: value for key, value in os.environ.items() if key not in ("PYTHONHOME", "PYTHONPATH", "__PYVENV_LAUNCHER__")}
     try:
+        payload = {"tool": tool, "argv": argv, "cwd": os.getcwd(), "project": os.path.dirname(os.path.abspath(sys.prefix))}
         done = subprocess.run([asent, "guard", "check"], input=json.dumps(payload).encode(), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, timeout=TIMEOUT_SECONDS, env=env)
         answer = json.loads(done.stdout.decode("utf-8")) if done.returncode == 0 else None
@@ -109,7 +118,7 @@ def shim(tool, here):
     """`bin/uv` and `bin/poetry` in directory `here`: check, then become the real tool later on PATH. Never returns."""
     import os
     argv = sys.argv[1:]
-    if any(word in TOOL_WATCHED[tool] for word in argv):
+    if argv and not any(tuple(argv[:len(start)]) == start for start in TOOL_HARMLESS[tool]):
         answer = ask(tool, argv)
         if answer["decision"] != "allow":
             sys.stderr.write(answer["message"] + "\n")

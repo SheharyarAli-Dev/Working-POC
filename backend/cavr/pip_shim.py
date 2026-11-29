@@ -98,7 +98,7 @@ def main(argv=None, *, pip_runner=None, out=None, store=None, **verify_options) 
         verdict = {"status": "UNRESOLVED", "stage": "internal", "rule": "INTERNAL_ERROR",
                    "reason": f"the pipeline failed: {type(exc).__name__}: {exc}", "packages": []}
 
-    install = _install(verdict, options, pip_runner or subprocess.call)
+    install = _install(verdict, options, pip_runner or run_pip)
     code = EXIT_CODES.get(verdict.get("status"), EXIT_CODES["UNRESOLVED"])
     if options["install"] and code == 0 and install["returncode"] != 0:
         code = EXIT_INSTALL_FAILED
@@ -208,6 +208,12 @@ def render(verdict: dict, install: dict) -> str:
 
 
 # --- internals ---------------------------------------------------------------
+
+def run_pip(command) -> int:
+    """Run pip without any configuration file. `--isolated` skips the user's one, but pip still reads the global and
+    the environment's own pip.conf, where `[install] requirement` would add a package that was not verified."""
+    return subprocess.call(command, env={**os.environ, "PIP_CONFIG_FILE": os.devnull})
+
 
 def _default_store():
     """The shared CAVR database, or None (no cache, no log) when it cannot be opened."""
