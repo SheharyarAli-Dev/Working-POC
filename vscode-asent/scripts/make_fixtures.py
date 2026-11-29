@@ -17,6 +17,8 @@ extension does: `gate --json`, `init --json`, `doctor --json`, and the line `das
 | init           | `asent init --json` on a fresh repository                   | -            |
 | dashboard      | the line `asent dashboard --json` prints (the server is not started) | -   |
 | check-block    | `asent check --json` in a clone whose requirements.txt adds `reqeusts==2.31.0` (denied) | - |
+| git-hooks-set  | `asent git-hooks install --auto --json` in a clone with the committed hook and no hooks path | - |
+| git-hooks-kept | the same with `core.hooksPath` already set: left as it is, the line to add | - |
 
 CAVR's PyPI and OSV answers are the recorded real answers the gate tests use (real pypdf 6.19.0 wheel
 and registry response, `tests/test_cavr_support.py`), so these runs need no network. SATRA runs the
@@ -177,6 +179,29 @@ def check_block(work, monkeypatch):
     return result
 
 
+def _git_hooks(work, monkeypatch, existing):
+    from backend.cavr import git_hooks
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    origin = GateRepo(work / "origin")
+    origin.commit({**cavr_files(), ".githooks/pre-commit": git_hooks.hook_text()}, message="reviewed .asent/ and .githooks/")
+    git(work, "clone", "-q", str(origin.root), str(work / "repo"))
+    if existing:
+        git(work / "repo", "config", "core.hooksPath", "my-hooks")
+    code, result = _json_stdout(["git-hooks", "install", "--auto", "--json", f"--repository={work / 'repo'}"])
+    if code != 0 or result["hooks_path"] != ("kept-existing" if existing else "set"):
+        raise ScenarioError(f"git-hooks exited {code}: {result}")
+    return result
+
+
+def git_hooks_set(work, monkeypatch):
+    return _git_hooks(work, monkeypatch, existing=False)
+
+
+def git_hooks_kept(work, monkeypatch):
+    return _git_hooks(work, monkeypatch, existing=True)
+
+
 def dashboard(work, monkeypatch):
     from backend.commands import dashboard as dash
     return json.loads(json.dumps(dash.info(dash.DEFAULT_PORT)))  # cli.dashboard_command prints json.dumps(info(port))
@@ -314,8 +339,10 @@ def neutral(value, work: Path, env=None):
 
 
 SCENARIOS = {"accept": accept, "cavr-block": cavr_block, "review": review, "sable-block": sable_block, "satra-block": satra_block,
-             "doctor": doctor, "init": init, "dashboard": dashboard, "check-block": check_block}
-FOLDER = {"doctor": "doctor", "init": "init", "dashboard": "dashboard", "check-block": "check"}
+             "doctor": doctor, "init": init, "dashboard": dashboard, "check-block": check_block,
+             "git-hooks-set": git_hooks_set, "git-hooks-kept": git_hooks_kept}
+FOLDER = {"doctor": "doctor", "init": "init", "dashboard": "dashboard", "check-block": "check",
+          "git-hooks-set": "git-hooks", "git-hooks-kept": "git-hooks"}
 
 
 def main(argv=None):

@@ -11,7 +11,7 @@ const all = files.map((f) => [f, code(f)] as const);
 
 describe("security properties of src/", () => {
   it("has the expected modules", () => {
-    assert.deepStrictEqual(files.sort(), ["args.ts", "check.ts", "cli.ts", "diagnostics.ts", "doctor.ts", "extension.ts", "html.ts", "notify.ts", "panel.ts", "report.ts"]);
+    assert.deepStrictEqual(files.sort(), ["args.ts", "check.ts", "cli.ts", "diagnostics.ts", "doctor.ts", "extension.ts", "githooks.ts", "html.ts", "notify.ts", "panel.ts", "report.ts"]);
   });
 
   it("processes are started only in cli.ts, only with spawn, and never through a shell", () => {

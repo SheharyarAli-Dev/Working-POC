@@ -21,7 +21,7 @@ import httpx
 from backend.config import VERSION
 from backend.integrations.research_loader import load as load_research
 
-LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check','guard')
+LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check','guard','git-hooks')
 
 def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
@@ -43,10 +43,17 @@ def init_command(args):
         from backend.cavr.venv_guard import GuardError,install as install_guard
         try:guard=install_guard(Path(args.repository))
         except GuardError as e:guard_error=str(e)
+    git_hooks,git_hooks_error=None,None
+    if not args.no_git_hooks and is_top_level(args.repository):  # the pre-commit check; never overrides other hooks
+        from backend.cavr.git_hooks import GitHooksError,install as install_git_hooks
+        try:git_hooks=install_git_hooks(Path(args.repository))
+        except GitHooksError as e:git_hooks_error=str(e)
+    failed=2 if hook_error or guard_error or git_hooks_error else 0
     if args.json:
         emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook,
-                   'venv_guard':{'error':guard_error} if guard_error else guard})
-        return 2 if hook_error or guard_error else 0
+                   'venv_guard':{'error':guard_error} if guard_error else guard,
+                   'git_hooks':{'error':git_hooks_error} if git_hooks_error else git_hooks})
+        return failed
     for name in report['files']:print(name)
     if report['not_copied']:print('Not approved (not an exact pin): '+', '.join(report['not_copied']))
     print('Starter written. Review every file in .asent/, then remove "_starter" from .asent/config.json; until then every gate decision is REVIEW.')
@@ -58,7 +65,41 @@ def init_command(args):
         print(f'.asent/ was written, but the venv guard was not installed: {guard_error} '
               'Fix that, then run `asent guard install`.',file=sys.stderr)
     if guard:print_guard(guard,'install')
-    return 2 if hook_error or guard_error else 0
+    if git_hooks_error:
+        print(f'.asent/ was written, but the git pre-commit check was not installed: {git_hooks_error} '
+              'Fix that, then run `asent git-hooks install`.',file=sys.stderr)
+    if git_hooks:print_git_hooks(git_hooks)
+    return failed
+
+def is_top_level(path):
+    from backend.gate.defaults import top_level
+    root=Path(path).expanduser().resolve()
+    top=top_level(root) if root.is_dir() else None
+    return top is not None and top.resolve()==root
+
+def print_git_hooks(result):
+    print(f"{result['file']}: {result['file_change']}")
+    state=result['hooks_path']
+    if state=='set':print('core.hooksPath: set to .githooks for this repository. Commit .githooks/ so clones have it too.')
+    elif state=='kept-existing':
+        print(f"core.hooksPath: not changed, because it would switch off other hooks ({result['existing']}).")
+        print('To run the check, add this line to your existing pre-commit hook:')
+        print('  '+result['line'])
+    else:print(f'core.hooksPath: {state}')
+
+def git_hooks_command(args):
+    from backend.cavr import git_hooks
+    repository=Path(args.repository) if args.repository else Path.cwd()
+    try:
+        if args.git_hooks_action=='install':result=git_hooks.install(repository,auto=args.auto)
+        else:result=git_hooks.uninstall(repository,keep_files=args.keep_files)
+    except git_hooks.GitHooksError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    if args.json:emit_json(result)
+    else:print_git_hooks(result)
+    return 0
 
 def print_guard(result,action):
     if result['venv'] is None:
@@ -206,7 +247,16 @@ def main(argv=None):
     sub.add_parser('capabilities')
     p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed) and the Claude Code hook');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
     p.add_argument('--no-agent-hook',action='store_true',help='do not write the Claude Code hook into .claude/')
+    p.add_argument('--no-git-hooks',action='store_true',help='do not write .githooks/pre-commit or set core.hooksPath')
     p.add_argument('--no-venv-guard',action='store_true',help='do not write the pip / uv / poetry guard into the project venv')
+    p=sub.add_parser('git-hooks',help='the git pre-commit check of staged dependency files: `git-hooks install`, `git-hooks uninstall`')
+    actions=p.add_subparsers(dest='git_hooks_action',required=True)
+    q=actions.add_parser('install',parents=[json_flag],help='write .githooks/pre-commit; set core.hooksPath unless other hooks exist')
+    q.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
+    q.add_argument('--auto',action='store_true',help="(the editor) write no file; connect only a .githooks that is exactly asent's")
+    q=actions.add_parser('uninstall',parents=[json_flag],help='unset core.hooksPath when it is ours; remove an unmodified pre-commit')
+    q.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
+    q.add_argument('--keep-files',action='store_true',help='keep .githooks/ and do not connect it automatically again')
     p=sub.add_parser('guard',help="the project venv's pip / uv / poetry guard: `guard install`, `guard uninstall`")
     guards=p.add_subparsers(dest='guard_action',required=True)
     guards.add_parser('check',help='(run by the guard) answer one command read as JSON on stdin')
@@ -246,6 +296,7 @@ def main(argv=None):
     if args.action=='hook':return hook_command(args)
     if args.action=='check':return check_command(args)
     if args.action=='guard':return guard_command(args)
+    if args.action=='git-hooks':return git_hooks_command(args)
     if args.action=='report' and (args.run is None or args.legacy_run is not None):return report_command(args)
     with httpx.Client(base_url=args.url,timeout=180,trust_env=False) as client:
         def call(method,path,body=None):

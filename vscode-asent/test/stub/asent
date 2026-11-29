@@ -90,6 +90,12 @@ switch (argv[0]) {
     if (mode === "slow-check") setTimeout(finish, 4000); else finish();
     break;
   }
+  case "git-hooks": {
+    const result = fixture("git-hooks", mode === "hooks-kept" ? "git-hooks-kept.json" : "git-hooks-set.json");
+    print(argv[1] === "uninstall" ? { ...result, hooks_path: "unset" } : result);
+    process.exit(0);
+    break;
+  }
   case "dashboard": {
     if (mode === "dashboard-busy") {
       print({ error: "port 8000 on 127.0.0.1 is already in use (another dashboard?); choose one with --port" });

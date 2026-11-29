@@ -28,7 +28,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "In an untrusted folder ASENT only shows an existing asent-report.json. Init, Run gate, the dashboard and the CAVR check of saved dependency files need a trusted folder, and the workspace's asent.path and asent.baseBranch settings are ignored.",
+      "description": "In an untrusted folder ASENT only shows an existing asent-report.json. Init, Run gate, the dashboard, the CAVR check of saved dependency files and connecting .githooks need a trusted folder, and the workspace's asent.path and asent.baseBranch settings are ignored.",
       "restrictedConfigurations": [
         "asent.path",
         "asent.baseBranch"

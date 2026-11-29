@@ -42,6 +42,11 @@ describe("ASENT extension (untrusted folder)", () => {
     assert.strictEqual((await api()).state().decision, "BLOCK", "the shown report is unchanged");
   });
 
+  it("the folder's .githooks are not connected", async () => {
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.deepStrictEqual(callsOf("git-hooks"), []);
+  });
+
   it("saving a dependency file starts no CAVR check", async () => {
     const document = await vscode.workspace.openTextDocument(path.join(FOLDER, "requirements.txt"));
     const edit = new vscode.WorkspaceEdit();

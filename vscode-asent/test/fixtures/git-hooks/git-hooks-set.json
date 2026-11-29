@@ -1,0 +1,8 @@
+{
+  "repository": "/workspace/project",
+  "file": ".githooks/pre-commit",
+  "file_change": "unchanged",
+  "hooks_path": "set",
+  "existing": null,
+  "line": null
+}

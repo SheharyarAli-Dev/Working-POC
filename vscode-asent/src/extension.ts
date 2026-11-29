@@ -6,8 +6,9 @@ import * as vscode from "vscode";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { readGitHooks, gitHooksNotice } from "./githooks";
 import { runAsent, startDashboard, resolveAsent, AsentNotFound, AsentOutputError, AsentCancelled, Dashboard, RunResult } from "./cli";
-import { gateArgs, reportArgs, initArgs, doctorArgs, dashboardArgs, checkArgs, reportFile } from "./args";
+import { gateArgs, reportArgs, initArgs, doctorArgs, dashboardArgs, checkArgs, gitHooksArgs, gitHooksUndoArgs, reportFile } from "./args";
 import { CheckScheduler, CheckReport, CHECK_DELAY_MS, isDependencyFile, readCheck, checkProblems, failureProblem, Problem } from "./check";
 import { fromJson, GateReport, ReportError, Decision } from "./report";
 import { readDoctor, doctorLines, notFoundLines, dockerMissing, DoctorError } from "./doctor";
@@ -54,6 +55,8 @@ export function activate(context: vscode.ExtensionContext): AsentApi {
   checking.name = "ASENT CAVR check";
   checking.text = "$(sync~spin) ASENT: checking dependencies";
   context.subscriptions.push(cavrProblems, checking, ...checkOnSave());
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(connectGitHooks));
+  connectGitHooks();
   context.subscriptions.push(output, problems, status, { dispose: () => panel.dispose() }, { dispose: stopDashboard },
     vscode.commands.registerCommand("asent.init", () => guarded(initProject)),
     vscode.commands.registerCommand("asent.gate", () => guarded(runGate)),
@@ -161,6 +164,35 @@ function reportError(e: unknown): void {
 function errorOf(result: RunResult): string | null {
   const json = result.json as Record<string, unknown> | null;
   return json && typeof json === "object" && typeof json.error === "string" ? json.error : null;
+}
+
+// --- the committed git pre-commit check -----------------------------------------------------------
+
+/** In trusted folders with a .githooks/pre-commit: asent connects it when no other hooks would be switched off. */
+function connectGitHooks(): void {
+  if (!vscode.workspace.isTrusted) return;
+  for (const folder of vscode.workspace.workspaceFolders ?? []) {
+    if (fs.existsSync(path.join(folder.uri.fsPath, ".githooks", "pre-commit"))) void connectFolder(folder);
+  }
+}
+
+async function connectFolder(folder: vscode.WorkspaceFolder): Promise<void> {
+  const cwd = folder.uri.fsPath;
+  const run = (args: string[]) => runAsent(asentCommand(folder), args, { cwd, timeoutMs: SHORT_TIMEOUT_MS });
+  try {
+    const notice = gitHooksNotice(readGitHooks((await run(gitHooksArgs(cwd))).json));
+    if (!notice) return;
+    if (notice.details.length) show(notice.details);
+    const buttons = notice.details.length ? ["Show line", notice.undo] : [notice.undo];
+    const choice = await vscode.window.showInformationMessage(notice.text, ...buttons);
+    if (choice === "Show line") output.show(true);
+    if (choice === notice.undo) {
+      await run(gitHooksUndoArgs(cwd));
+      show(["asent git-hooks: switched off for this repository (asent git-hooks install switches it on again)."]);
+    }
+  } catch (e) {
+    show([`The git pre-commit check was not connected: ${e instanceof Error ? e.message : String(e)}`]); // no notification: nothing was asked for
+  }
 }
 
 // --- CAVR's check of a saved dependency file -----------------------------------------------------

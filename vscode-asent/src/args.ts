@@ -34,6 +34,15 @@ export function checkArgs(folder: string, relative: string): string[] {
   return ["check", "--json", `--repository=${folder}`, "--", relative];
 }
 
+// `--auto` connects only a committed .githooks that holds exactly asent's own hook, and writes no file.
+export function gitHooksArgs(folder: string): string[] {
+  return ["git-hooks", "install", "--auto", "--json", `--repository=${folder}`];
+}
+
+export function gitHooksUndoArgs(folder: string): string[] {
+  return ["git-hooks", "uninstall", "--keep-files", "--json", `--repository=${folder}`];
+}
+
 export function dashboardArgs(): string[] {
   return ["dashboard", "--json"];
 }

@@ -20,7 +20,9 @@ describe("ASENT extension (trusted folder)", () => {
   it("activates on its own because the folder has .asent/ (no command run yet)", async () => {
     await until("activation", () => vscode.extensions.getExtension(ID)?.isActive === true);
     assert.strictEqual(vscode.workspace.isTrusted, true);
-    assert.deepStrictEqual(calls(), [], "no asent call before a command, since there is no asent-report.json yet");
+    await until("the git hooks call", () => callsOf("git-hooks").length === 1);
+    assert.deepStrictEqual(calls().map((c) => c.argv), [["git-hooks", "install", "--auto", "--json", `--repository=${FOLDER}`]],
+      "the only asent call before a command: the folder is trusted and has .githooks/pre-commit; there is no asent-report.json yet");
     assert.strictEqual((await api()).state().statusText, "$(shield) ASENT");
   });
 

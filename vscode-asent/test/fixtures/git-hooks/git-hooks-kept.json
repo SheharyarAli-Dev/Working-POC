@@ -1,0 +1,8 @@
+{
+  "repository": "/workspace/project",
+  "file": ".githooks/pre-commit",
+  "file_change": "unchanged",
+  "hooks_path": "kept-existing",
+  "existing": "core.hooksPath = my-hooks",
+  "line": "sh \"$(git rev-parse --show-toplevel)/.githooks/pre-commit\" || exit 1"
+}
