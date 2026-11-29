@@ -21,7 +21,7 @@ import httpx
 from backend.config import VERSION
 from backend.integrations.research_loader import load as load_research
 
-LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check')
+LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check','guard')
 
 def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
@@ -38,18 +38,54 @@ def init_command(args):
         from backend.cavr.agent_hook_install import HookInstallError,install
         try:hook=install(Path(args.repository))
         except HookInstallError as e:hook_error=str(e)
+    guard,guard_error=None,None
+    if not args.no_venv_guard:  # pip / uv / poetry of the project's virtual environment
+        from backend.cavr.venv_guard import GuardError,install as install_guard
+        try:guard=install_guard(Path(args.repository))
+        except GuardError as e:guard_error=str(e)
     if args.json:
-        emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook})
-        return 2 if hook_error else 0
+        emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook,
+                   'venv_guard':{'error':guard_error} if guard_error else guard})
+        return 2 if hook_error or guard_error else 0
     for name in report['files']:print(name)
     if report['not_copied']:print('Not approved (not an exact pin): '+', '.join(report['not_copied']))
     print('Starter written. Review every file in .asent/, then remove "_starter" from .asent/config.json; until then every gate decision is REVIEW.')
     if hook_error:
         print(f'.asent/ was written, but the Claude Code hook was not installed: {hook_error} '
               'Fix that, then run `asent hook install claude-code`.',file=sys.stderr)
-        return 2
     if hook:print_hook(hook,'install')
+    if guard_error:
+        print(f'.asent/ was written, but the venv guard was not installed: {guard_error} '
+              'Fix that, then run `asent guard install`.',file=sys.stderr)
+    if guard:print_guard(guard,'install')
+    return 2 if hook_error or guard_error else 0
+
+def print_guard(result,action):
+    if result['venv'] is None:
+        print('venv guard: no virtual environment (.venv or venv) here'+
+              ('; run `asent guard install` after creating one' if action=='install' else ''))
+        return
+    for name,state in result['files'].items():print(f'{name}: {state}')
+    if action=='install':
+        print('venv guard: pip in this environment (and uv, poetry while it is activated) asks CAVR before it installs; '
+              'VERIFIED installs are hash-pinned, everything else is blocked, also without asent.')
+
+def guard_command(args):
+    from backend.cavr import venv_guard
+    if args.guard_action=='check':return venv_guard.check(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout)
+    repository=Path(args.repository) if args.repository else repository_top()
+    try:result=(venv_guard.install if args.guard_action=='install' else venv_guard.uninstall)(repository,args.venv)
+    except venv_guard.GuardError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    if args.json:emit_json(result)
+    else:print_guard(result,args.guard_action)
     return 0
+
+def repository_top():
+    from backend.gate.defaults import top_level
+    return top_level(Path.cwd()) or Path.cwd()
 
 def print_hook(result,action):
     if result['diff']:print(result['diff'],end='' if result['diff'].endswith('\n') else '\n')
@@ -68,8 +104,7 @@ def hook_command(args):
         from backend.cavr import agent_hook
         return agent_hook.main(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout,sys.stderr)
     from backend.cavr.agent_hook_install import HookInstallError,install,uninstall
-    from backend.gate.defaults import top_level
-    repository=Path(args.repository) if args.repository else (top_level(Path.cwd()) or Path.cwd())
+    repository=Path(args.repository) if args.repository else repository_top()
     try:result=(install if args.hook_action=='install' else uninstall)(repository,dry_run=args.dry_run)
     except HookInstallError as e:
         if args.json:emit_json({'error':str(e)})
@@ -171,6 +206,14 @@ def main(argv=None):
     sub.add_parser('capabilities')
     p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed) and the Claude Code hook');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
     p.add_argument('--no-agent-hook',action='store_true',help='do not write the Claude Code hook into .claude/')
+    p.add_argument('--no-venv-guard',action='store_true',help='do not write the pip / uv / poetry guard into the project venv')
+    p=sub.add_parser('guard',help="the project venv's pip / uv / poetry guard: `guard install`, `guard uninstall`")
+    guards=p.add_subparsers(dest='guard_action',required=True)
+    guards.add_parser('check',help='(run by the guard) answer one command read as JSON on stdin')
+    for name in ('install','uninstall'):
+        q=guards.add_parser(name,parents=[json_flag],help=f'{name} the guard in .venv (else venv) of the repository')
+        q.add_argument('--repository',help='project top level (default: the git repository containing the current folder)')
+        q.add_argument('--venv',help='the virtual environment, inside the project')
     p=sub.add_parser('check',parents=[json_flag],help='verify changed dependency files with CAVR and the base policy; exit 0 VERIFIED, 1 REJECTED/BLOCK, 2 UNRESOLVED')
     p.add_argument('files',nargs='*',help='dependency files (default: every one that differs from the remote base)')
     p.add_argument('--staged',action='store_true',help='check what is staged for commit (HEAD -> index)')
@@ -202,6 +245,7 @@ def main(argv=None):
     if args.action=='dashboard':return dashboard_command(args)
     if args.action=='hook':return hook_command(args)
     if args.action=='check':return check_command(args)
+    if args.action=='guard':return guard_command(args)
     if args.action=='report' and (args.run is None or args.legacy_run is not None):return report_command(args)
     with httpx.Client(base_url=args.url,timeout=180,trust_env=False) as client:
         def call(method,path,body=None):

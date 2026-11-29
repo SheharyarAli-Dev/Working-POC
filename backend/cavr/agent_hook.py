@@ -117,13 +117,17 @@ def main(stdin=None, stdout=None, stderr=None, *, environ=None, settings=None, d
     return EXIT_ALLOW
 
 
-def decide(installs, command, tool_name, tool_input, cwd: Path, settings: dict, started: float, deadline: float) -> dict:
-    """{allow: False, lines} or {allow: True, output}. Runs CAVR on every install; may raise (main blocks then)."""
+def decide(installs, command, tool_name, tool_input, cwd: Path, settings: dict, started: float, deadline: float,
+           policy_start: Path | None = None) -> dict:
+    """{allow: False, lines} or {allow: True, output}. Runs CAVR on every install; may raise (main blocks then).
+
+    The policy is that of the repository containing `policy_start` (default: `cwd`).
+    """
     from backend.cavr.base_policy import read_base_policy
     from backend.cavr.capture import parse_pip_command
 
     verifiable = [install for install in installs if install.problem is None]
-    policy = (settings["policy_reader"] or read_base_policy)(cwd) if verifiable else None
+    policy = (settings["policy_reader"] or read_base_policy)(policy_start or cwd) if verifiable else None
     run = LocalRun(settings, started, deadline) if verifiable and policy["result"] == "OK" else None
 
     rows = []
