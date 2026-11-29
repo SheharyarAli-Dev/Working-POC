@@ -5,7 +5,8 @@
 
 export const CHECK_SCHEMA = "asent.check.v1";
 export const CHECK_DELAY_MS = 1500;
-const STATUSES = ["VERIFIED", "REJECTED", "BLOCK", "UNRESOLVED"];
+const EXIT_CODES: Record<string, number> = { VERIFIED: 0, REJECTED: 1, BLOCK: 1, UNRESOLVED: 2 };
+const STATUSES = Object.keys(EXIT_CODES);
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -42,18 +43,35 @@ export function isDependencyFile(relative: string, configured: string[] = []): b
   if (!relative || parts[0] === "" || parts.includes("..") || /^[A-Za-z]:/.test(relative)) return false;
   const name = parts[parts.length - 1];
   if (configured.includes(parts.join("/")) || /requirements.*\.txt$/.test(name) || (name.endsWith(".txt") && parts.slice(0, -1).includes("requirements"))) return true;
+  if (/requirements.*\.in$/.test(name) || (name.endsWith(".in") && parts.slice(0, -1).includes("requirements")) || /constraints.*\.txt$/.test(name) || /^pylock(\..*)?\.toml$/.test(name)) return true;
   return name === "pyproject.toml" || (parts.length === 1 && name === "dependencies.lock.json");
 }
 
-export function readCheck(value: unknown): CheckReport {
+/**
+ * The report about `file` (relative to the workspace folder, which may lie below the repository's top). Anything partial
+ * is refused: a report without rows, about other files, or whose exit code says something else would hide a problem.
+ */
+export function readCheck(value: unknown, file: string): CheckReport {
   if (isObj(value) && typeof value.error === "string") throw new CheckError(value.error);
   if (!isObj(value) || value.schema !== CHECK_SCHEMA) throw new CheckError(`not a CAVR check report (expected schema ${CHECK_SCHEMA})`);
   if (typeof value.status !== "string" || !STATUSES.includes(value.status)) throw new CheckError("the check report has no known status");
   if (!Array.isArray(value.files) || !value.files.every(isObj)) throw new CheckError("the check report has no list of files");
+  if (value.exit_code !== EXIT_CODES[value.status]) throw new CheckError("the check report's exit code does not match its status");
+  for (const entry of value.files as Obj[]) {
+    if (!Array.isArray(entry.rows) || !entry.rows.every((row) => isObj(row) && typeof row.status === "string") || typeof entry.status !== "string") {
+      throw new CheckError("the check report has a file without a status or rows");
+    }
+    if (!sameFile(entry.file, file)) throw new CheckError("the check report is about another file");
+  }
+  if (value.files.length > 1 || (value.files.length === 0 && value.status === "VERIFIED")) throw new CheckError("the check report is not about this file");
   const reasons = Array.isArray(value.reasons) ? value.reasons.filter((r): r is string => typeof r === "string") : [];
   return { status: value.status, files: value.files as Obj[], reasons };
 }
 
+const sameFile = (reported: unknown, asked: string): boolean => {
+  const wanted = asked.replace(/\\/g, "/");
+  return typeof reported === "string" && (reported === wanted || reported.endsWith("/" + wanted));
+};
 const severity = (status: unknown): Problem["severity"] => (status === "REJECTED" || status === "BLOCK" ? "error" : "warning");
 const lineOf = (v: unknown): number => (Number.isInteger(v) && (v as number) >= 1 ? (v as number) - 1 : 0);
 

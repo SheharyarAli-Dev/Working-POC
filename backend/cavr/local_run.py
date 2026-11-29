@@ -20,8 +20,10 @@ from pathlib import Path
 DEADLINE_SECONDS = 270
 # Git sets some of these while a hook runs, for the repository the hook belongs to. A check reads the repository it was
 # asked about, so they are dropped (GIT_INDEX_FILE is kept only for a check of what is staged there).
-GIT_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                 "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_INDEX_FILE")
+# Every GIT_* variable is dropped except these, which name no other repository, index or object.
+KEPT_GIT_VARIABLES = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_ASKPASS", "GIT_SSH",
+                      "GIT_SSH_COMMAND", "GIT_EDITOR", "GIT_PAGER", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+                      "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"}
 DEEP_BUDGET = {"runs": 8, "run_seconds": 20, "package_seconds": 120, "gate_run_seconds": 150}  # fixed: part of the cache key
 REPAIR_SECONDS = 60
 REPAIR_MARGIN_SECONDS = 10
@@ -163,10 +165,10 @@ def repair_line(repair: dict) -> str:
 
 
 def clean_git_environment(keep_index: bool = False) -> None:
-    """Drop GIT_VARIABLES from this process (for the one-shot commands, before any git process is started)."""
-    for name in GIT_VARIABLES:
-        if not (keep_index and name == "GIT_INDEX_FILE"):
-            os.environ.pop(name, None)
+    """Drop git's variables from this process (for the one-shot commands, before any git process is started)."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        if name not in KEPT_GIT_VARIABLES and not (keep_index and name == "GIT_INDEX_FILE"):
+            del os.environ[name]
 
 
 def bounded(work, deadline: float):

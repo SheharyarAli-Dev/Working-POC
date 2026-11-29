@@ -534,7 +534,8 @@ def test_a_pip_conf_cannot_add_a_package_to_a_verified_install(e2e, tmp_path):
     assert installed(target) == {"top-1.0.dist-info", "helper-2.0.dist-info"}
 
 
-@pytest.mark.parametrize("prefix", ["timeout 60 ", "nice -n 5 ", "exec ", "command ", "env A=1 ", "nohup "])
+@pytest.mark.parametrize("prefix", ["timeout 60 ", "nice -n 5 ", "exec ", "command ", "env A=1 ", "nohup ", "time ",
+                                    "stdbuf -oL ", "setsid -w ", "env -i PATH=/usr/bin:/bin ", "timeout -vk 5 60 ", "nice --adjustment 5 ", "command -- "])
 def test_the_rewrite_runs_behind_every_wrapper(e2e, tmp_path, prefix):
     hook, _, _, _ = e2e
     target = tmp_path / "target"

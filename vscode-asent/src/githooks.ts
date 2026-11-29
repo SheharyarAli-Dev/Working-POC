@@ -41,9 +41,9 @@ export function gitHooksNotice(result: GitHooks): Notice | null {
   }
   if (result.state === "kept-existing") {
     return {
-      text: "ASENT: this repository's git hooks were left as they are. To check staged dependency files, add one line to your pre-commit hook.",
+      text: "ASENT: this repository's git hooks were left as they are. To check staged dependency files, add one line to your pre-commit and pre-merge-commit hooks.",
       undo: "Don't show again",
-      details: [`git hooks left as they are: ${result.existing ?? "there are hooks already"}. Add this line to that pre-commit hook:`, `  ${result.line ?? ""}`],
+      details: [`git hooks left as they are: ${result.existing ?? "there are hooks already"}. Add this line to its pre-commit and pre-merge-commit hooks (executable files):`, `  ${result.line ?? ""}`],
     };
   }
   return null;

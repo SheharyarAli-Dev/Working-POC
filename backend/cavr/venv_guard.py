@@ -27,6 +27,7 @@ import shlex
 from pathlib import Path
 
 from backend.cavr.agent_command import parse_command
+from backend.cavr.agent_hook_install import same_text
 from backend.cavr.local_run import CLOCK, DEADLINE_SECONDS, SETTINGS, bounded
 
 VENV_NAMES = (".venv", "venv")
@@ -34,8 +35,9 @@ MODULE = "asent_pip_guard.py"
 PTH = "asent_pip_guard.pth"
 PTH_TEXT = "import asent_pip_guard\n"
 TEMPLATE = Path(__file__).resolve().parent / "hook_assets" / MODULE
-MARKER = "# asent-guard-version:"
+MARKER = b"# asent-guard-version:"
 SHIM_MARKER = "# asent-guard-shim"
+SHIPPED: frozenset[str] = frozenset()  # SHA-256 of the guard and the shims in earlier releases (they may be replaced)
 TOOLS = ("uv", "poetry")
 MAX_INPUT_BYTES = 1_000_000
 
@@ -115,12 +117,14 @@ def install(repository, venv=None) -> dict:
         plan[directory / PTH] = (PTH_TEXT, None, 0o644)
     files = {}
     for path, (text, marker, _) in plan.items():
-        files[path] = _state(path, text, marker)
+        files[path] = _state(path, text)
         if files[path] == "foreign":
-            raise GuardError(f"{path} exists and was not written by asent; move it away first")
+            ours = marker and path.is_file() and marker in path.read_bytes()
+            raise GuardError(f"{path} " + ("was changed after asent wrote it; move it away first, it is not overwritten" if ours
+                                           else "exists and was not written by asent; move it away first"))
     shims = {} if os.name == "nt" else {venv / "bin" / tool: _shim_text(tool) for tool in TOOLS}
     for path, text in shims.items():
-        state = _state(path, text, SHIM_MARKER)
+        state = _state(path, text)
         files[path] = "kept-foreign" if state == "foreign" else state
         if files[path] == "write":
             plan[path] = (text, SHIM_MARKER, 0o755)
@@ -144,8 +148,7 @@ def uninstall(repository, venv=None) -> dict:
     for path, text in candidates.items():
         if not path.exists():
             continue
-        current = path.read_text(encoding="utf-8", errors="replace")
-        if path.is_symlink() or current != text:
+        if path.is_symlink() or not path.is_file() or path.read_bytes() != text.encode("utf-8"):
             files[path] = "kept"
             continue
         path.unlink()
@@ -181,18 +184,18 @@ def _site_packages(venv: Path) -> list[Path]:
     return found
 
 
-def _state(path: Path, text: str, marker) -> str:
-    """"write", "unchanged" or "foreign"."""
+def _state(path: Path, text: str) -> str:
+    """"write" (absent, an earlier release's, or ours with other line endings), "unchanged" (byte for byte) or "foreign"."""
     if path.is_symlink():
         return "foreign"
     if not path.exists():
         return "write"
     if not path.is_file():
         return "foreign"
-    current = path.read_text(encoding="utf-8", errors="replace")
-    if current == text:
+    current = path.read_bytes()
+    if current == text.encode("utf-8"):
         return "unchanged"
-    return "write" if marker and marker in "\n".join(current.splitlines()[:2]) else "foreign"
+    return "write" if same_text(current, text, SHIPPED) else "foreign"
 
 
 def _shim_text(tool: str) -> str:
@@ -206,6 +209,6 @@ def _shim_text(tool: str) -> str:
 
 def _write(path: Path, text: str, mode: int):
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(text, encoding="utf-8")
+    temporary.write_text(text, encoding="utf-8", newline="\n")
     os.chmod(temporary, mode)
     os.replace(temporary, path)

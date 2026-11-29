@@ -8,13 +8,14 @@ on by it, core.hooksPath.
                      folder, and nothing but our hooks in .githooks: `core.hooksPath = .githooks` is set for this
                      repository (and recorded in asent.hooksPathSet)
     "already"        core.hooksPath already is this .githooks folder
-    "connected"      the existing hooks folder's pre-commit already calls .githooks/pre-commit
+    "connected"      the existing hooks folder's pre-commit and pre-merge-commit are executable and hold `LINE`
     "kept-existing"  there is another hooks path or hook: never overridden, because setting core.hooksPath would switch
-                     those hooks off; `line` is what to add to its pre-commit
+                     those hooks off; `line` is what to add to its pre-commit and
+                     pre-merge-commit
     "other-hooks"    .githooks holds other files too: setting the path would start running them, so it is not set;
                      `existing` names them and `line` is the command for a person who has read them
     "opted-out"      `git config --local asent.hooks off` (what Undo records)
-    "not-executable" (auto) git would silently ignore the committed hook
+    "not-executable" (auto) the path would be or is .githooks, and git would silently ignore the committed hook
 
 `install(auto=True)` is what the VS Code extension runs for a trusted folder: it writes no file and sets the path only
 when `.githooks` holds nothing but our hooks, byte for byte (this version's or an earlier one's, `SHIPPED`) and
@@ -62,12 +63,13 @@ def install(repository, auto: bool = False) -> dict:
     states = {name: _state(path) for name, path in paths.items()}
     others = sorted(entry.name for entry in folder.iterdir() if entry.name not in NAMES) if folder.is_dir() else []
     if auto:
+        if _config(top, "--local", "--get", OPT_OUT) == ["off"]:
+            return {**result, "hooks_path": "opted-out"}
         if states[NAME] not in ("ours", "older") or "foreign" in states.values() or others:
             return {**result, "hooks_path": "not-ours"}
         if any(states[name] != "absent" and not os.access(path, os.X_OK) for name, path in paths.items()):
-            return {**result, "hooks_path": "not-executable"}
-        if _config(top, "--local", "--get", OPT_OUT) == ["off"]:
-            return {**result, "hooks_path": "opted-out"}
+            connection = _connect(top, others, dry_run=True)
+            return {**result, **({"hooks_path": "not-executable"} if connection["hooks_path"] in ("set", "already") else connection)}
     else:
         for name, state in states.items():
             if state == "foreign":
@@ -80,10 +82,12 @@ def install(repository, auto: bool = False) -> dict:
             elif not os.access(path, os.X_OK):
                 os.chmod(path, 0o755)
                 result["files"][f"{HOOKS_DIR}/{name}"] = "made executable"
-        tracked = (_git(top, "ls-files", "-s", "--", HOOKS_DIR) or "").splitlines()
-        if any(line.startswith("100644") and line.rpartition("/")[2] in NAMES for line in tracked):
+        tracked = dict(reversed(line.split("\t", 1)) for line in (_git(top, "ls-files", "-s", "--", HOOKS_DIR) or "").splitlines())
+        modes = [tracked.get(f"{HOOKS_DIR}/{name}") for name in NAMES]
+        ignores_modes = _config(top, "--type=bool", "--get", "core.fileMode") == ["false"]
+        if any(mode.startswith("100644") if mode else ignores_modes for mode in modes):
             result["note"] = ("git has the hooks as not executable, so clones would ignore them; run: "
-                              f"git update-index --chmod=+x {' '.join(f'{HOOKS_DIR}/{name}' for name in NAMES)}")
+                              f"git add --chmod=+x {' '.join(f'{HOOKS_DIR}/{name}' for name in NAMES)}")
         _config(top, "--local", "--unset-all", OPT_OUT)
     return {**result, **_connect(top, others)}
 
@@ -91,6 +95,7 @@ def install(repository, auto: bool = False) -> dict:
 def uninstall(repository, keep_files: bool = False) -> dict:
     top = _top(repository)
     result = {"repository": str(top), "files": {}, "hooks_path": "not-set", "existing": None, "line": None, "note": None}
+    _forget_if_changed(top)
     if _config(top, "--local", "--get-all", "core.hooksPath") == [HOOKS_DIR]:
         if _config(top, "--local", "--get", SET_BY_US) == ["true"]:
             _config(top, "--local", "--unset-all", "core.hooksPath")
@@ -134,7 +139,15 @@ def _state(path: Path) -> str:
     return "older" if hashlib.sha256(data).hexdigest() in SHIPPED else "foreign"
 
 
-def _connect(top: Path, others: list[str]) -> dict:
+def _forget_if_changed(top: Path):
+    """The path is no longer the one asent set: whatever is set from now on is the user's."""
+    if _config(top, "--local", "--get-all", "core.hooksPath") != [HOOKS_DIR]:
+        _config(top, "--local", "--unset-all", SET_BY_US)
+
+
+def _connect(top: Path, others: list[str], dry_run: bool = False) -> dict:
+    if not dry_run:
+        _forget_if_changed(top)
     values = [entry.split("\t", 1)[-1] for entry in _config(top, "--show-origin", "--get-all", "core.hooksPath") or []]
     if values:
         effective = values[-1]
@@ -149,21 +162,24 @@ def _connect(top: Path, others: list[str]) -> dict:
         if not hooks:
             if others:
                 return {"hooks_path": "other-hooks", "existing": f"{HOOKS_DIR} also holds {', '.join(others)}", "line": SET_COMMAND}
+            if dry_run:
+                return {"hooks_path": "set"}
             if _config(top, "--local", "core.hooksPath", HOOKS_DIR) is None or _config(top, "--local", SET_BY_US, "true") is None:
                 raise GitHooksError("git config core.hooksPath could not be set")
             return {"hooks_path": "set"}
         existing = f"{directory} holds {', '.join(hooks)}"
-    if _calls_ours(directory / NAME):
+    if all(_calls_ours(directory / name) for name in NAMES):
         return {"hooks_path": "connected", "existing": existing}
     return {"hooks_path": "kept-existing", "existing": existing, "line": LINE}
 
 
 def _calls_ours(path: Path) -> bool:
+    """git runs this hook (it is executable) and `LINE` is one of its lines, exactly: a failing check stops it."""
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = path.read_bytes().decode("utf-8", "replace").split("\n")
     except OSError:
         return False
-    return any(f"{HOOKS_DIR}/{NAME}" in line and not line.lstrip().startswith("#") for line in lines)
+    return os.access(path, os.X_OK) and any(line.strip(" \t") == LINE for line in lines)
 
 
 def _hooks_folder(top: Path) -> Path:

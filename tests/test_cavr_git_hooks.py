@@ -139,8 +139,9 @@ def test_sample_hooks_do_not_count(clone):
 def test_the_printed_line_connects_an_existing_hooks_path(clone, own_home, bin_dir):
     mine = own_home / "my hooks"
     mine.mkdir()
-    (mine / "pre-commit").write_text(f"#!/bin/sh\n{LINE}\necho mine-ran >&2\n")
-    (mine / "pre-commit").chmod(0o755)
+    for name in ("pre-commit", "pre-merge-commit"):
+        (mine / name).write_text(f"#!/bin/sh\n{LINE}\necho mine-ran >&2\n")
+        (mine / name).chmod(0o755)
     git(clone, "config", "--global", "core.hooksPath", str(mine))
     assert install(clone)["hooks_path"] == "connected"
     stand_in(bin_dir, 1, "CAVR check: BLOCK")
@@ -219,7 +220,7 @@ def test_a_hook_that_is_not_executable_is_repaired_or_reported(clone, bin_dir):
 def test_a_hook_git_tracks_as_not_executable_gets_a_note(clone):
     install(clone)
     git(clone, "-c", "core.fileMode=false", "add", "--chmod=-x", ".githooks")
-    assert "git update-index --chmod=+x .githooks/pre-commit .githooks/pre-merge-commit" in install(clone)["note"]
+    assert "git add --chmod=+x .githooks/pre-commit .githooks/pre-merge-commit" in install(clone)["note"]
     git(clone, "update-index", "--chmod=+x", ".githooks/pre-commit", ".githooks/pre-merge-commit")
     assert install(clone)["note"] is None
 
@@ -543,3 +544,105 @@ def test_init_outside_a_repository_or_below_its_top_sets_no_hook(tmp_path, clone
     sub.mkdir()
     assert cli.main(["init", "--repository", str(sub), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["git_hooks"] is None and hooks_path(clone) is None
+
+
+# --- review of the fix commits -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("code, passes", [(1, False), (2, False), (0, True)])
+@pytest.mark.parametrize("name", ["pins.in", "deps/prod.lst"])  # configured files: the fallback's names do not match them
+def test_a_verdict_with_a_warning_in_front_of_it_still_decides(clone, bin_dir, name, code, passes):
+    install(clone)
+    stand_in(bin_dir, code, "warning: something on stderr\nCAVR check: BLOCK (staged)")
+    assert (commit(clone, {name: "x==1\n"}, bin_dir).returncode == 0) is passes
+
+
+@pytest.mark.parametrize("name", ["requirements\n.txt", "requirements/a\nb.txt"])
+def test_a_newline_in_a_name_does_not_hide_it(clone, bin_dir, name):
+    install(clone)
+    git(clone, "add", "-A")
+    git(clone, "-c", "core.hooksPath=/dev/null", "commit", "-q", "-m", "hooks")
+    assert commit(clone, {name: "x==1\n"}, bin_dir).returncode != 0
+
+
+def test_opted_out_comes_before_not_executable(clone):
+    install(clone)
+    uninstall(clone, keep_files=True)
+    for name in (".githooks/pre-commit", ".githooks/pre-merge-commit"):
+        os.chmod(clone / name, 0o644)
+    assert install(clone, auto=True)["hooks_path"] == "opted-out"
+
+
+def test_not_executable_is_only_reported_when_git_would_use_the_hook(clone, own_home):
+    install(clone)
+    git(clone, "config", "--local", "--unset-all", "core.hooksPath")
+    mine = own_home / "my-hooks"
+    mine.mkdir()
+    git(clone, "config", "--global", "core.hooksPath", str(mine))
+    os.chmod(clone / ".githooks" / "pre-commit", 0o644)  # called through `sh`, so its mode does not matter there
+    assert install(clone, auto=True)["hooks_path"] == "kept-existing"
+
+
+@pytest.mark.parametrize("text, mode, connected", [
+    ("#!/bin/sh\n{LINE}\n", 0o755, True),
+    ("#!/bin/sh\n  {LINE}  \n", 0o755, True),
+    ("#!/bin/sh\n{LINE}\n", 0o644, False),  # git ignores it
+    ("#!/bin/sh\necho .githooks/pre-commit\n", 0o755, False),
+    ("#!/bin/sh\nsh .githooks/pre-commit || true\n", 0o755, False),
+    ("#!/bin/sh\n{LINE} || true\n", 0o755, False),
+    ("#!/bin/sh\n: {LINE}\n", 0o755, False)])
+def test_connected_means_that_git_runs_the_exact_line(clone, own_home, text, mode, connected):
+    mine = own_home / "my-hooks"
+    mine.mkdir()
+    git(clone, "config", "--global", "core.hooksPath", str(mine))
+    for name in ("pre-commit", "pre-merge-commit"):
+        (mine / name).write_text(text.replace("{LINE}", LINE))
+        (mine / name).chmod(mode)
+    result = install(clone)
+    assert result["hooks_path"] == ("connected" if connected else "kept-existing")
+    assert result["line"] == (None if connected else LINE)
+
+
+def test_a_hooks_path_without_the_merge_hook_is_not_connected(clone, own_home):
+    mine = own_home / "my-hooks"
+    mine.mkdir()
+    git(clone, "config", "--global", "core.hooksPath", str(mine))
+    (mine / "pre-commit").write_text(f"#!/bin/sh\n{LINE}\n")
+    (mine / "pre-commit").chmod(0o755)
+    assert install(clone)["hooks_path"] == "kept-existing"
+
+
+def test_a_githooks_path_the_user_set_later_is_not_unset(clone, own_home):
+    assert install(clone)["hooks_path"] == "set"
+    git(clone, "config", "--local", "core.hooksPath", "other")
+    install(clone)  # asent sees that the path is no longer its own
+    git(clone, "config", "--local", "core.hooksPath", ".githooks")
+    assert uninstall(clone)["hooks_path"] == "kept" and hooks_path(clone) == ".githooks"
+
+
+def test_uninstall_forgets_a_path_that_is_no_longer_ours(clone):
+    install(clone)
+    git(clone, "config", "--local", "core.hooksPath", "other")
+    uninstall(clone)
+    git(clone, "config", "--local", "core.hooksPath", ".githooks")
+    assert uninstall(clone)["hooks_path"] == "kept"
+
+
+def test_a_hook_git_will_record_as_not_executable_gets_a_note(clone):
+    git(clone, "config", "core.fileMode", "false")
+    assert "--chmod=+x" in install(clone)["note"]
+
+
+@pytest.mark.parametrize("command", ["install", "uninstall", "init"])
+def test_git_variables_of_another_repository_are_not_written_to(clone, tmp_path, monkeypatch, command):
+    other = tmp_path / "other"
+    other.mkdir()
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    if command == "uninstall":
+        install(clone)
+    before = (other / ".git" / "config").read_text()
+    argv = ["init", "--repository", str(clone), "--force"] if command == "init" else ["git-hooks", command, "--repository", str(clone)]
+    done = subprocess.run([sys.executable, "-m", "backend.cli", *argv], cwd=clone, capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "PYTHONPATH": str(REPO), "GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)})
+    assert done.returncode == 0, done.stderr
+    assert (other / ".git" / "config").read_text() == before
+    assert hooks_path(clone) == (None if command == "uninstall" else ".githooks")

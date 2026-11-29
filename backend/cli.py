@@ -27,7 +27,9 @@ def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
 
 def init_command(args):
+    from backend.cavr.local_run import clean_git_environment
     from backend.project_config.starter import init_project
+    clean_git_environment()  # git config is written below: only for the repository that was asked about
     try:report=init_project(Path(args.repository),force=args.force)
     except (FileExistsError,ValueError) as e:
         if args.json:emit_json({'error':str(e)})
@@ -116,7 +118,7 @@ def print_git_hooks(result):
     if state=='set':print('core.hooksPath: set to .githooks for this repository. Commit .githooks/ so clones have it too.')
     elif state=='kept-existing':
         print(f"core.hooksPath: not changed, because it would switch off other hooks ({result['existing']}).")
-        print('To run the check, add this line to your existing pre-commit hook:')
+        print('To run the check, add this line to your existing pre-commit and pre-merge-commit hooks (executable files):')
         print('  '+result['line'])
     elif state=='other-hooks':
         print(f"core.hooksPath: not set, because git would then also run other hooks ({result['existing']}).")

@@ -22,7 +22,7 @@ import difflib
 import json
 from pathlib import Path
 
-from backend.cavr.agent_hook_install import SETTINGS_RELATIVE, HookInstallError, _write
+from backend.cavr.agent_hook_install import SETTINGS_RELATIVE, HookInstallError, _write, json_text
 
 MCP_RELATIVE = ".mcp.json"
 NAME = "asent"
@@ -89,7 +89,7 @@ def _read(root: Path, relative: str):
     try:
         text = path.read_text(encoding="utf-8")
         value = json.loads(text) if text.strip() else {}
-    except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError
+    except (ValueError, RecursionError) as exc:  # JSONDecodeError, UnicodeDecodeError; too deeply nested
         raise HookInstallError(f"{relative} is not valid JSON ({exc}); fix it first, nothing was written") from None
     if not isinstance(value, dict):
         raise HookInstallError(f"{relative} is not a JSON object; nothing was written")
@@ -106,7 +106,7 @@ def _list(settings: dict, key: str) -> list:
 def _finish(root: Path, changes, dry_run: bool) -> dict:
     diff, changed = [], []
     for relative, old_text, old, new in changes:
-        text = old_text if new == old else json.dumps(new, indent=2, ensure_ascii=False) + "\n"
+        text = old_text if new == old else json_text(new, relative)
         changed.append((relative, text, text != old_text))
         diff += difflib.unified_diff(old_text.splitlines(keepends=True), text.splitlines(keepends=True),
                                      fromfile=f"a/{relative}", tofile=f"b/{relative}")

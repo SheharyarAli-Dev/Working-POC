@@ -294,7 +294,7 @@ base branch's `.asent/`), and `asent init` sets them all up; each has its own co
 
 | Capture point | Set up by | What it does |
 | :--- | :--- | :--- |
-| `asent check [FILE...] [--staged] [--json]` | nothing | verifies changed dependency files: the added or changed lines of `*requirements*.txt` and of the configured requirements files (remote base → working tree; `--staged`: HEAD → index), every configured requirements line when `dependencies.lock.json` changes. In `pyproject.toml` a change outside what is known to name no dependency, and `poetry.lock`, `uv.lock`, `Pipfile`, `setup.py`, ... are UNRESOLVED (CAVR does not verify them), and so is a file that does not exist. Exit 0 VERIFIED (or nothing changed), 1 REJECTED / BLOCK, 2 UNRESOLVED |
+| `asent check [FILE...] [--staged] [--json]` | nothing | verifies changed dependency files: the added or changed lines of `*requirements*.txt`, of the configured requirements files and of files they include with `-r` (remote base → working tree; `--staged`: HEAD → index), every configured requirements line when `dependencies.lock.json` changes. In `pyproject.toml` a change outside what is known to name no dependency, and `poetry.lock`, `uv.lock`, `pylock.toml`, `*constraints*.txt`, `requirements*.in`, `Pipfile`, `setup.py`, ... are UNRESOLVED (CAVR does not verify them), and so is a file that does not exist. Exit 0 VERIFIED (or nothing changed), 1 REJECTED / BLOCK, 2 UNRESOLVED |
 | VS Code extension | installing it; trusted folders only | on save of a dependency file runs `asent check` in the background (1.5 s after the last save; a newer save stops the older run) and shows the result in Problems. REJECTED / BLOCK are errors; UNRESOLVED and a check that could not run are warnings |
 | venv guard | `asent init` (`--no-venv-guard`), `asent guard install` / `uninstall` | `pip`, `pip3` and `python -m pip` of the project's `.venv` / `venv`, activated or not, ask CAVR before every command that is not known to install nothing. VERIFIED runs the hash-pinned install of exactly the verified files; anything else, also asent missing, is blocked. Other pip commands and every other Python start are unaffected (measured: about 1 ms per start). Shims check `uv` and `poetry` while the venv is activated (unless the venv has its own); their installs are always blocked, as in the hook. Not guarded: `uvx`, `pipenv`, `pdm`, `python -m uv`, `setup.py`, a second venv in the project |
 | git pre-commit | `asent init` (`--no-git-hooks`), `asent git-hooks install` / `uninstall` | committed `.githooks/pre-commit` and `pre-merge-commit` run `asent check --staged` and block the commit or merge on anything but VERIFIED; without asent, when a dependency file is staged |
@@ -306,7 +306,7 @@ install` sets it, and so does the VS Code extension in a trusted folder (with an
 `.githooks` holds nothing but the hooks asent ships, so that nobody else's hooks are switched on.
 
 **An existing `core.hooksPath` (or a hook in `.git/hooks`) is never overridden**, because setting another path would
-switch those hooks off. asent then prints the one line to add to the existing pre-commit hook, and the extension shows
+switch those hooks off. asent then prints the one line to add to the existing pre-commit and pre-merge-commit hooks, and the extension shows
 it: `sh "$(git rev-parse --show-toplevel)/.githooks/pre-commit" || exit 1`. A hook file a person edited is never overwritten.
 
 **Every check on this page runs on the developer's machine, so it can be bypassed on purpose**: `git commit

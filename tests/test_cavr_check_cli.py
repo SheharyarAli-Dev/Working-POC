@@ -481,3 +481,107 @@ def test_cli_prints_the_json_document_also_at_the_deadline(project, capsys, monk
         assert "did not finish" in json.loads(capsys.readouterr().out)["reasons"][0]
     finally:
         release.set()
+
+
+# --- review of the fix commits -------------------------------------------------------------------------------------
+
+def unresolved_policy(top):
+    return {"result": "UNRESOLVED", "rule": "NO_REMOTE_BASE_BRANCH", "reason": "no remote base", "policy": None, "repository": str(top),
+            "base": {"ref": None, "how": None, "sha": None}, "config_digest": None, "requirements_files": []}
+
+
+def config_naming(name):
+    document = json.loads(cavr_files()[".asent/config.json"])
+    document["modules"]["CAVR"]["requirements_files"] = [name]
+    return json.dumps(document)
+
+
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("where", ["HEAD", "index", "working-tree"])
+def test_a_configured_file_counts_also_when_the_base_policy_cannot_be_read(project, staged, where):
+    if where != "working-tree":
+        project.write(".asent/config.json", config_naming("pins.in"))
+        git(project.clone, "add", "-A")
+        if where == "HEAD":
+            git(project.clone, "commit", "-q", "-m", "config")
+    project.write("pins.in", "evil==1\n")
+    git(project.clone, "add", "-A")
+    if where == "working-tree":
+        project.write(".asent/config.json", config_naming("pins.in"))
+    report = project.run(staged=staged, policy_reader=unresolved_policy)
+    assert (report["status"], report["exit_code"]) == ("UNRESOLVED", 2), report
+    assert "pins.in" in [file["file"] for file in report["files"]]  # without a base, the working tree lists every dependency file
+
+
+def test_a_file_the_change_itself_adds_to_the_config_is_checked(project):
+    project.write(".asent/config.json", config_naming("pins.in"))
+    project.write("pins.in", "evil==1\n")
+    git(project.clone, "add", "-A")
+    assert project.run(staged=True)["status"] == "BLOCK"
+
+
+def test_an_unreadable_config_with_an_unreadable_policy_is_unresolved(project):
+    project.write(".asent/config.json", "{broken")
+    project.write("pins.in", "evil==1\n")
+    git(project.clone, "add", "-A")
+    assert project.run(staged=True, policy_reader=unresolved_policy)["exit_code"] == 2
+
+
+def test_nothing_staged_is_verified_also_without_a_policy(project):
+    assert project.run(staged=True, policy_reader=unresolved_policy)["status"] == "VERIFIED"
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_a_file_included_by_an_unchanged_requirements_file_is_checked(tmp_path, staged):
+    project = Check(tmp_path, requirements="-r deps/base.in\n", files={"deps/base.in": "# none\n--requirement=more.lst\n", "deps/more.lst": "# none\n"})
+    project.write("deps/more.lst", "evil==1\n")
+    git(project.clone, "add", "-A")
+    report = project.run(staged=staged)
+    assert report["status"] == "BLOCK" and only(report)["file"] == "deps/more.lst"
+
+
+@pytest.mark.parametrize("name", ["pylock.toml", "pylock.dev.toml", "constraints.txt", "dev-constraints.txt", "requirements.in", "requirements-dev.in"])
+def test_files_that_decide_versions_are_not_silently_ignored(project, name):
+    project.write(name, "x==1\n")
+    report = project.run()
+    assert report["status"] == "UNRESOLVED" and only(report)["rule"] == "MANIFEST_NOT_VERIFIED"
+
+
+@pytest.mark.parametrize("table", ["semantic_release", "bumpversion", "commitizen"])
+def test_tool_tables_that_hold_commands_are_not_harmless(tmp_path, table):
+    project = Check(tmp_path, files={"pyproject.toml": "[project]\nname = 'x'\n"})
+    project.write("pyproject.toml", f"[project]\nname = 'x'\n[tool.{table}]\nbuild_command = 'pip install evil'\n")
+    assert project.run()["status"] == "UNRESOLVED"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="bytes in names")
+def test_a_name_that_is_not_text_is_printed_not_a_crash(project, capsysbinary):
+    path = os.path.join(os.fsencode(project.clone), b"requirements-\xff.txt")
+    with open(path, "wb") as handle:
+        handle.write(b"evil==1\n")
+    report = project.run()
+    assert report["status"] != "VERIFIED"
+    local_check.render(report).encode("utf-8")
+
+
+def test_every_git_variable_but_the_harmless_ones_is_dropped(monkeypatch):
+    from backend.cavr.local_run import clean_git_environment
+    for name in ("GIT_DIR", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_ATTR_SOURCE", "GIT_REPLACE_REF_BASE", "GIT_SOMETHING_NEW", "GIT_INDEX_FILE"):
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "someone")
+    clean_git_environment(keep_index=True)
+    assert {name for name in os.environ if name.startswith("GIT_")} >= {"GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME", "GIT_INDEX_FILE"}
+    assert not {"GIT_DIR", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_ATTR_SOURCE", "GIT_REPLACE_REF_BASE", "GIT_SOMETHING_NEW"} & set(os.environ)
+    clean_git_environment()
+    assert "GIT_INDEX_FILE" not in os.environ
+
+
+@pytest.mark.parametrize("argv, target", [(["hook", "claude-code"], "backend.cavr.agent_hook.main"), (["guard", "check"], "backend.cavr.venv_guard.check"),
+                                          (["mcp"], "backend.cavr.mcp_server.serve")])
+def test_every_command_drops_the_git_variables(monkeypatch, argv, target):
+    seen = []
+    monkeypatch.setattr(target, lambda *args, **kwargs: seen.append("GIT_DIR" in os.environ) or 0)
+    monkeypatch.setenv("GIT_DIR", "/somewhere/else")
+    cli.main(argv)
+    assert seen == [False]

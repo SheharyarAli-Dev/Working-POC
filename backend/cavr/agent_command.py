@@ -19,17 +19,23 @@ How the text is read (POSIX shell rules, the parts an install can hide in):
 - The line is split at `&&`, `||`, `;`, `|`, `&`, newlines and parentheses into simple commands. Redirections and
   their targets are taken out; a here-document's body is data, except when it is fed to a shell.
 - In front of the program: reserved words (`if`, `then`, `do`, `{`, ...), `NAME=value` assignments and wrappers
-  (`sudo`, `env`, `command`, `exec`, `time`, `timeout`, `nice`, `nohup`, ...) are skipped. `xargs`, `find` and
-  `watch` take their command from elsewhere: if an installer is named after them, the command is blocked.
-- Programs that run another program (`poetry run`, `conda run`, `docker exec`, `flock`, `ionice`, ... in
-  `RUNNERS`) are searched for an installer program among their arguments; an install found there is not
-  rewritable. `su -c`, `runuser -c` and `script -c` strings are read again.
+  (`sudo`, `env`, `command`, `exec`, `time`, `timeout`, `nice`, ... in `WRAPPERS`, with the options each one has) are
+  skipped. A wrapper option that is not listed blocks when the command names an installer: the next word may be its
+  value or the program. `xargs`, `find` and `watch` take their command from elsewhere: if an installer is named after
+  them, the command is blocked.
+- Programs that run another program (`poetry run`, `conda run`, `docker exec`, `flock`, ... in `RUNNERS`) are
+  searched for an installer program among their arguments; an install found there is not rewritable. `su -c`,
+  `runuser -c` and `script -c` strings are read again.
+- Any other program this module does not know blocks when its arguments name an installer and, after it, an install
+  word (`chronic pip install x`, `trap "pip install x" EXIT`), except `DATA_PROGRAMS` (`echo`, `grep`, `git commit`, ...).
 - An installer's subcommand passes only when it is known to install nothing (`PIP_HARMLESS`, `UV_HARMLESS`, ...); one
-  this module does not know is blocked, and so is a watched pip subcommand after an option it does not know.
+  this module does not know is blocked, and so is any pip command after an option it does not know.
 - A computed subcommand or module (`pip $SUB`, `python -m $M install`) blocks, and so does a shell that reads its
-  commands from a pipe or `-s` (`echo 'pip install x' | sh`) when the command line names an installer.
-- `bash -c STRING`, `sh -c STRING`, `eval ...`, `$(...)`, backticks, `<(...)` and a here-document fed to a shell
-  are read again, up to `MAX_DEPTH` levels; installs found there are not rewritable.
+  commands from a pipe or `-s` (`echo 'pip install x' | sh`) when the command line names an installer, and a computed
+  program (`$P $S x`) when an earlier assignment names one. A glob or brace expansion counts as computed.
+- `bash -c STRING`, `sh -c STRING`, `eval ...`, `$(...)`, backticks, `<(...)`, those inside `${...}`, `$((...))` and an
+  unquoted here-document, and a here-document fed to a shell are read again, up to `MAX_DEPTH` levels; installs found
+  there are not rewritable.
 - `cd DIR` (a literal directory) followed by `&&`, `;` or a newline, or by `|| exit` and then one of those,
   changes the directory of the commands after it (`|| return` does not stop a command line outside a function). Any other `cd`, `pushd` or `popd` makes it unknown; an
   install after that is blocked.
@@ -37,8 +43,9 @@ How the text is read (POSIX shell rules, the parts an install can hide in):
   the same command, blocks it: such a variable can change the index or the options the install uses.
 
 Not seen (documented limitations): installs made by code the agent writes and runs (`python -c`, a script, a
-script piped to a shell that names no installer), aliases and functions defined outside this command, programs
-that run other programs and are not in `RUNNERS` (`ssh host pip install` runs elsewhere and passes), and
+script piped to a shell that names no installer), aliases and functions defined outside this command, a program name
+computed from something other than this command (a file, an environment variable) with computed arguments, `ssh host
+pip install` (it runs elsewhere and passes), `DATA_PROGRAMS` made to run something by their own options, and
 installers this module does not name.
 """
 from __future__ import annotations
@@ -51,11 +58,16 @@ from backend.cavr.capture import PIP_PROGRAM, PYTHON_PROGRAM
 
 MAX_DEPTH = 4  # levels of `bash -c` / `eval` / `$(...)` read again; deeper is blocked
 
-# What a computed or unreadable command is searched for (quotes and backslashes removed first).
-INSTALLER_WORD = re.compile(r"(?<![\w.-])(pip[0-9.]*|pipx|uvx?|poetry|pipenv|pdm|conda|mamba|micromamba|easy_install"
-                            r"|pip-sync|rye)(\.exe)?(?![\w-])", re.IGNORECASE)
-INSTALL_WORDS = {"install", "add", "sync", "inject"}
-ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=")
+# What a computed or unreadable command is searched for (quotes and backslashes removed first). `-mpip` counts too.
+INSTALLER = (r"(?<![\w.-])(?:-[A-Za-z]*m)?(pip[0-9.]*t?|pipx|uvx?|poetry|pipenv|pdm|conda|mamba|micromamba|easy_install"
+             r"|pip-sync|pip-review|rye|hatch|pixi|piptools)(\.exe)?")
+INSTALLER_WORD = re.compile(INSTALLER + r"(?![\w-])", re.IGNORECASE)
+INSTALL_WORDS = {"install", "add", "sync", "inject", "download", "wheel"}
+# An installer named with an install word after it, or an installer whose every use installs.
+NAMED_INSTALL = re.compile(INSTALLER + r"(?=[\s,;]|$).*?(?<![\w-])(install|add|sync|inject|download|wheel|lock|update|upgrade"
+                           r"|create|remove|tool)(?![\w-])"
+                           r"|(?<![\w.-])(uvx?|easy_install|pip-sync|pip-review)(\.exe)?\s+\S", re.IGNORECASE | re.DOTALL)
+ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[.*?\])?\+?=", re.DOTALL)
 INSTALLER_ENV = re.compile(r"^(PIP|UV|PIPX|POETRY|PDM|CONDA)_")
 HARMLESS_ENV = {"PIP_DISABLE_PIP_VERSION_CHECK", "PIP_NO_INPUT", "PIP_NO_COLOR", "PIP_PROGRESS_BAR", "PIP_QUIET",
                 "PIP_VERBOSE", "PIP_NO_CACHE_DIR", "PIP_ROOT_USER_ACTION", "PIP_REQUIRE_VIRTUALENV",
@@ -69,7 +81,7 @@ SEQUENCING = {"&&", ";", "\n", None}  # after `cd DIR`, these keep the new direc
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "ash"}
 OPENING = {"if", "while", "until", "for", "select", "case"}
 CLOSING = {"fi", "done", "esac"}
-MIDDLE = {"then", "else", "elif", "do", "!"}
+MIDDLE = {"then", "else", "elif", "do", "!", "coproc"}
 HEADERS = {"for", "select", "case"}  # the rest of such a segment is not a command
 FEEDERS = {"xargs", "parallel", "find", "watch"}
 # Programs that run another program given in their arguments: name -> subcommands that do it (None: every use).
@@ -84,6 +96,45 @@ STRING_RUNNERS = {"su", "runuser", "script", "flock"}  # run the string given wi
 # A runner's command that is one of these is not an install: the scan of its arguments stops there.
 STOP_PROGRAMS = {"echo", "printf", "git", "grep", "cat", "ls", "test", "true", "false", "make", "pytest", "npm",
                  "node", "tail", "head"}
+DIRECT_RUNNERS = {"poetry", "pipenv", "pdm", "rye", "hatch", "pyenv"}  # the program comes right after `run` / `exec`
+# Programs for which a word is only text: `grep "pip install" docs` runs nothing. Any other program this module does
+# not know that is given an install in its arguments (`chronic pip install x`, `trap "pip install x" EXIT`) is blocked.
+DATA_PROGRAMS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "cat", "ls", "test", "[", "[[", "true", "false", ":", "head",
+                 "tail", "wc", "uniq", "cut", "tr", "diff", "which", "type", "whereis", "touch", "mkdir", "cp", "mv", "rm",
+                 "tee", "read", "mapfile", "jq", "curl", "pytest", "ssh", "scp", "asent", "return", "set", "unset", "apt", "apt-get", "brew"}
+STDIN_RUNNERS = {"at", "batch", "crontab"}  # they run what they read
+STARTUP_VARIABLES = {"BASH_ENV", "ENV", "PROMPT_COMMAND"}
+GIT_DATA = {"commit", "log", "tag", "show", "status", "add", "notes", "stash", "branch", "checkout", "switch", "merge",
+            "diff", "blame"}
+GH_DATA = {"pr", "issue", "release", "search"}
+
+
+@dataclass(frozen=True)
+class _Options:
+    """The options of a wrapper in front of a program. One that is not listed here makes the command unreadable."""
+    flags: str = ""                        # short options without a value
+    values: str = ""                       # short options with one
+    long_flags: frozenset = frozenset()    # an attached `=value` is allowed
+    long_values: frozenset = frozenset()
+
+
+WRAPPERS = {
+    "sudo": _Options("ABbEHknPS", "ugpCTUrt", frozenset({"--preserve-env", "--set-home", "--non-interactive", "--stdin",
+                     "--background", "--askpass", "--reset-timestamp"}), frozenset({"--user", "--group", "--prompt", "--other-user"})),
+    "doas": _Options("n", "uC"),
+    "env": _Options("i0v", "uC", frozenset({"--ignore-environment", "--null", "--debug"}), frozenset({"--unset", "--chdir"})),
+    "command": _Options("pvV"), "builtin": _Options(), "exec": _Options("cl", "a"), "nohup": _Options(),
+    "setsid": _Options("cfw", "", frozenset({"--ctty", "--fork", "--wait"})),
+    "time": _Options("pvaqV", "fo", frozenset({"--portability", "--verbose", "--append", "--quiet"}), frozenset({"--format", "--output"})),
+    "nice": _Options("", "n", frozenset(), frozenset({"--adjustment"})),
+    "timeout": _Options("v", "sk", frozenset({"--foreground", "--preserve-status", "--verbose"}), frozenset({"--signal", "--kill-after"})),
+    "stdbuf": _Options("", "ioe", frozenset(), frozenset({"--input", "--output", "--error"})),
+    "busybox": _Options(), "toybox": _Options(),
+}
+SHELL_LETTERS = set("abcefhiklmnoprstuvxBCDEHIOPT")
+SHELL_LONG_FLAGS = {"--login", "--norc", "--noprofile", "--posix", "--restricted", "--verbose", "--noediting", "--debugger",
+                    "--help", "--version"}
+SHELL_LONG_VALUES = {"--rcfile", "--init-file"}
 
 PIP_GLOBAL_VALUES = {"--log", "--log-file", "--local-log", "--proxy", "--retries", "--timeout", "--exists-action",
                      "--trusted-host", "--cert", "--client-cert", "--cache-dir", "--python", "--keyring-provider",
@@ -116,7 +167,21 @@ OTHER_INSTALLERS = {  # program -> subcommands known to install nothing (None: e
     "pipenv": {"graph", "check", "audit", "scripts", "shell", "run", "verify", "requirements", "activate", "open"},
     "pdm": {"list", "show", "info", "search", "config", "run", "outdated", "venv", "cache", "completion", "init", "export"},
     "rye": {"list", "show", "config", "run", "version", "init"},
-    "easy_install": None, "pip-sync": None, "uvx": None,
+    "hatch": {"version", "config", "status", "clean", "help"},  # its `run`, `test`, `env` and `dep` install the project's dependencies
+    "pixi": {"info", "search", "config", "help", "completion"},
+    "easy_install": None, "pip-sync": None, "pip-review": None, "pip-compile": None, "uvx": None,
+}
+PYTHON_MODULES = {"pipenv": "pipenv", "pdm": "pdm", "hatch": "hatch", "conda": "conda", "rye": "rye", "easy_install": "easy_install",
+                  "piptools": "pip-sync", "pip_review": "pip-review"}  # module of `python -m` -> its key above
+# Options accepted in front of the subcommand: (without a value, with one). Any other one blocks: the next word may be its value.
+COMMON_FLAGS = {"-h", "--help", "-V", "--version", "-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "--no-color"}
+TOOL_OPTIONS = {
+    "poetry": (POETRY_GLOBAL_FLAGS, {"-C", "--directory", "-P", "--project"}),
+    "pipenv": ({"--bare", "--clear", "--venv", "--where", "--py"}, {"--python"}),
+    "pdm": (set(), {"-c", "--config", "-p", "--project"}),
+    "hatch": ({"--no-interactive"}, {"-e", "--env", "-p", "--project", "--data-dir", "--cache-dir", "--config"}),
+    "mamba": (set(), {"-n", "--name", "-p", "--prefix", "-r", "--root-prefix", "--rc-file"}),
+    "micromamba": (set(), {"-n", "--name", "-p", "--prefix", "-r", "--root-prefix", "--rc-file"}),
 }
 EXACT_VERSION = re.compile(r"\d+(\.\d+)*([a-zA-Z0-9.+!-]*)")
 POETRY_AT = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?@(.+)$")
@@ -147,8 +212,15 @@ class _Word:
     text: str
     start: int
     end: int
-    literal: bool = True   # False when it holds an expansion ($VAR, $(...), backticks, ~): its value is not known
+    literal: bool = True   # False when it holds an expansion ($VAR, $(...), backticks, ~, *, ?, {a,b}): its value is not known
     subs: list[str] = field(default_factory=list)  # bodies of $(...), `...`, <(...) inside it
+    quoted: bool = False   # some of it was quoted
+    brackets: bool = False  # an unquoted [...], which is a glob for a program name and an extra in `pkg[x]`
+
+    @property
+    def certain(self) -> bool:
+        """The shell passes on exactly this one word."""
+        return self.literal and not self.brackets
 
 
 @dataclass
@@ -157,6 +229,7 @@ class _Op:
     start: int
     end: int
     body: str | None = None  # a here-document's body
+    subs: list[str] = field(default_factory=list)  # $(...) and backticks the shell runs in that body
 
 
 def parse_command(text, cwd) -> list[Install]:
@@ -174,6 +247,11 @@ def parse_command(text, cwd) -> list[Install]:
 def mentions_installer(text: str) -> bool:
     """True when `text`, with quotes and backslashes removed, names a package installer anywhere."""
     return bool(INSTALLER_WORD.search(re.sub(r"['\"\\]", "", text)))
+
+
+def names_install(text: str) -> bool:
+    """True when `text` names a package installer and, after it, an install word (or an installer that only installs)."""
+    return bool(NAMED_INSTALL.search(re.sub(r"['\"\\]", "", text)))
 
 
 def rewrite_text(text: str, replacements) -> str:
@@ -202,7 +280,7 @@ class _Lexer:
         text = self.text
         while self.i < len(text):
             c = text[self.i]
-            if c in " \t\r":
+            if c in " \t":  # bash keeps a carriage return as part of a word
                 self.i += 1
             elif c == "\\" and text.startswith("\n", self.i + 1):
                 self.i += 2
@@ -234,25 +312,39 @@ class _Lexer:
             target = self.tokens[index + 1] if index + 1 < len(self.tokens) else None
             if not isinstance(target, _Word):
                 raise ParseError("a here-document has no delimiter")
-            lines = []
-            while self.i < len(text):
-                end = text.find("\n", self.i)
-                end = len(text) if end < 0 else end
-                line = text[self.i:end]
-                self.i = end + 1
-                if (line.lstrip("\t") if op.value == "<<-" else line) == target.text:
-                    break
-                lines.append(line)
-            op.body = "\n".join(lines)
+            body, self.i, ended = self._heredoc(self.i, target.text, op.value == "<<-", target.quoted)
+            if not ended and mentions_installer(body):
+                raise ParseError("a here-document has no end")
+            op.body = body
+            if not target.quoted:
+                op.subs = _Lexer(body).expansions(quoted=True)
         self.pending = []
+
+    def _heredoc(self, position, delimiter, strip_tabs, quoted):
+        """(body, index after the delimiter line, whether that line was found) of a here-document at `position`."""
+        text, lines = self.text, []
+        while position < len(text):
+            end = text.find("\n", position)
+            end = len(text) if end < 0 else end
+            line = text[position:end]
+            while not quoted and end < len(text) and (len(line) - len(line.rstrip("\\"))) % 2:  # `\` joins the next line
+                start = end + 1
+                end = text.find("\n", start)
+                end = len(text) if end < 0 else end
+                line = line[:-1] + text[start:end]
+            position = end + 1
+            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                return "\n".join(lines), position, True
+            lines.append(line)
+        return "\n".join(lines), position, False
 
     def _word(self) -> _Word:
         text, start = self.text, self.i
         word = _Word("", start, start)
-        buf = []
+        buf, bare = [], []  # bare: only the characters written without quotes
         while self.i < len(text):
             c = text[self.i]
-            if c in " \t\r\n;&|()":
+            if c in " \t\n;&|()":
                 break
             if c in "<>":
                 if not text.startswith("(", self.i + 1):
@@ -267,13 +359,16 @@ class _Lexer:
                 if end < 0:
                     raise ParseError("unterminated single quote")
                 buf.append(text[self.i + 1:end])
+                word.quoted = True
                 self.i = end + 1
             elif c == '"':
+                word.quoted = True
                 self._double_quoted(word, buf)
             elif c == "\\":
                 if text.startswith("\n", self.i + 1):
                     self.i += 2
                 else:
+                    word.quoted = True
                     buf.append(text[self.i + 1:self.i + 2])
                     self.i += 2
             elif c == "$":
@@ -284,7 +379,12 @@ class _Lexer:
                 if c == "~" and self.i == start:
                     word.literal = False
                 buf.append(c)
+                bare.append(c)
                 self.i += 1
+        written = "".join(bare)
+        if re.search(r"[*?]|\{.*(,|\.\.).*\}", written, re.DOTALL):
+            word.literal = False  # a glob or a brace expansion
+        word.brackets = bool(re.search(r"\[.+\]", written, re.DOTALL))
         word.text, word.end = "".join(buf), self.i
         return word
 
@@ -304,7 +404,7 @@ class _Lexer:
                     buf.append("\\" + following)
                 self.i += 2
             elif c == "$":
-                self._dollar(word, buf)
+                self._dollar(word, buf, quoted=True)
             elif c == "`":
                 self._backtick(word, buf)
             else:
@@ -312,30 +412,30 @@ class _Lexer:
                 self.i += 1
         raise ParseError("unterminated double quote")
 
-    def _dollar(self, word, buf):
+    def _dollar(self, word, buf, quoted=False):
         text, start = self.text, self.i
         following = text[self.i + 1:self.i + 2]
-        if text.startswith("$((", self.i):
-            self.i = self._closing_double_paren(self.i + 3)
-        elif following == "(":
+        if following == "(":  # also $((...)): as a command it holds the same $(...), and `$((cmd) | x)` is one
             end = self._match_paren(self.i + 2)
             word.subs.append(text[self.i + 2:end])
             self.i = end + 1
         elif following == "{":
-            end = text.find("}", self.i + 2)
-            if end < 0:
-                raise ParseError("unterminated ${")
+            end = self._match_brace(self.i + 2, quoted)
+            word.subs += _Lexer(text[self.i + 2:end]).expansions(quoted)
             self.i = end + 1
-        elif following == "'":
+        elif following == "'" and not quoted:
             position = self.i + 2
             while position < len(text) and text[position] != "'":
                 position += 2 if text[position] == "\\" else 1
             if position >= len(text):
                 raise ParseError("unterminated $'")
+            word.quoted, word.literal = True, False  # still "computed", but searched by what it says
+            buf.append(ANSI_ESCAPE.sub(_ansi, text[self.i + 2:position]))
             self.i = position + 1
-        elif following == '"':
+            return
+        elif following == '"' and not quoted:
             self.i += 1  # $"..." is a translated string: read it as a double-quoted one
-            word.literal = False
+            word.literal, word.quoted = False, True
             self._double_quoted(word, buf)
             return
         elif following and (following.isalnum() or following in "_@*#?$!-"):
@@ -369,39 +469,109 @@ class _Lexer:
         self.i = position + 1
 
     def _match_paren(self, position: int) -> int:
-        """Index of the `)` closing the `(` just before `position`; quotes and nesting respected."""
-        text, depth = self.text, 1
+        """Index of the `)` closing the `(` just before `position`; quotes, nesting, comments and here-documents respected."""
+        text, depth, word_start, waiting = self.text, 1, True, []
         while position < len(text):
-            c = text[position]
-            if c == "\\":
-                position += 2
-                continue
-            if c == "'":
-                end = text.find("'", position + 1)
-                if end < 0:
-                    raise ParseError("unterminated single quote")
-                position = end + 1
-                continue
-            if c == '"':
+            c, at_start = text[position], word_start
+            word_start = c in " \t\n;&|()"
+            if c == "#" and at_start:
+                end = text.find("\n", position)
+                position = len(text) if end < 0 else end
+                word_start = False
+            elif at_start and CASE.match(text, position):
+                raise ParseError("`case` inside $( )")  # its patterns hold unbalanced parentheses
+            elif text.startswith("<<<", position):
+                position += 3
+            elif text.startswith("<<", position):
+                match = HEREDOC.match(text, position)
+                if not match:
+                    raise ParseError("a here-document inside $( ) has a delimiter CAVR cannot read")
+                plain = match.group("plain")
+                delimiter = plain if plain is not None else match.group("single") if match.group("single") is not None else match.group("double")
+                waiting.append((delimiter.removeprefix("\\"), bool(match.group("tabs")), plain is None or plain.startswith("\\")))
+                position = match.end()
+            elif c == "\n" and waiting:
                 position += 1
-                while position < len(text) and text[position] != '"':
-                    position += 2 if text[position] == "\\" else 1
-                position += 1
-                continue
-            if c == "(":
-                depth += 1
+                for delimiter, tabs, quoted in waiting:
+                    _, position, _ = self._heredoc(position, delimiter, tabs, quoted)
+                waiting, position = [], min(position, len(text))
+            elif c == "(":
+                depth, position = depth + 1, position + 1
             elif c == ")":
                 depth -= 1
                 if depth == 0:
                     return position
-            position += 1
+                position += 1
+            else:
+                position = self._skip(position, quoted=False)
         raise ParseError("unbalanced parentheses")
 
-    def _closing_double_paren(self, position: int) -> int:
-        end = self.text.find("))", position)
-        if end < 0:
-            raise ParseError("unterminated $((")
-        return end + 2
+    def _match_brace(self, position: int, quoted: bool) -> int:
+        """Index of the `}` closing the `${` just before `position`."""
+        while position < len(self.text):
+            if self.text[position] == "}":
+                return position
+            position = self._skip(position, quoted)
+        raise ParseError("unterminated ${")
+
+    def _skip(self, position: int, quoted: bool) -> int:
+        """The index after the character, quoted string or expansion at `position`."""
+        text, c = self.text, self.text[position]
+        if c == "\\":
+            return position + 2
+        if c == "'" and not quoted:
+            end = text.find("'", position + 1)
+            if end < 0:
+                raise ParseError("unterminated single quote")
+            return end + 1
+        if c == '"':
+            position += 1
+            while position < len(text) and text[position] != '"':
+                position = self._skip(position, quoted=True)
+            if position >= len(text):
+                raise ParseError("unterminated double quote")
+            return position + 1
+        if c == "`":
+            position += 1
+            while position < len(text) and text[position] != "`":
+                position += 2 if text[position] == "\\" else 1
+            if position >= len(text):
+                raise ParseError("unterminated backtick")
+            return position + 1
+        if text.startswith("$(", position):
+            return self._match_paren(position + 2) + 1
+        if text.startswith("${", position):
+            return self._match_brace(position + 2, quoted) + 1
+        if text.startswith("$'", position) and not quoted:
+            position += 2
+            while position < len(text) and text[position] != "'":
+                position += 2 if text[position] == "\\" else 1
+            return position + 1
+        return position + 1
+
+    def expansions(self, quoted: bool) -> list[str]:
+        """The bodies of every $(...), `...` and <(...) the shell runs in this text (a here-document body, ${...})."""
+        text, position, found, outer = self.text, 0, [], quoted
+        while position < len(text):
+            if text[position] == '"':  # what is inside double quotes is expanded too
+                quoted, position = outer or not quoted, position + 1
+                continue
+            end = self._skip(position, quoted)
+            if text.startswith("$(", position) or (not quoted and text[position] in "<>" and text.startswith("(", position + 1)):
+                end = self._match_paren(position + 2) + 1
+                found.append(text[position + 2:end - 1])
+            elif text[position] == "`":
+                found.append(re.sub(r"\\(.)", r"\1", text[position + 1:end - 1], flags=re.DOTALL))
+            elif text.startswith("${", position):
+                found += _Lexer(text[position + 2:end - 1]).expansions(quoted)
+            position = end
+        return found
+
+
+ANSI_ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|.)", re.DOTALL)
+STDIN_FILE = re.compile(r"^(-$|/dev/(stdin|fd/)|/proc/)")
+CASE = re.compile(r"case[ \t\n]")
+HEREDOC = re.compile(r"<<(?P<tabs>-?)[ \t]*(?:'(?P<single>[^'\n]*)'|\"(?P<double>[^\"\n]*)\"|(?P<plain>\\?[\w.+-]+))(?=[\s;&|()<>]|$)")
 
 
 # --- parser -------------------------------------------------------------------------------------------------
@@ -431,6 +601,9 @@ class _State:
 
 
 class _Parser:
+    def __init__(self):
+        self.values: list[str] = []  # assignments seen so far, at every level: what a computed program may be
+
     def parse(self, text: str, cwd: Path | None, depth: int, nested: str | None) -> list[Install]:
         if depth > MAX_DEPTH:
             if mentions_installer(text):
@@ -457,6 +630,11 @@ class _Parser:
         for word in segment.words + [target for _, target in segment.redirects]:
             for body in word.subs:
                 found += self.parse(body, state.cwd, depth + 1, "inside a command substitution ($(...) or backticks)")
+        for op, target in segment.redirects:
+            for body in op.subs:
+                found += self.parse(body, state.cwd, depth + 1, "inside a command substitution in a here-document")
+            if op.value == "<<<":
+                self.values.append(target.text)  # `read c <<< "pip install x"; $c`
         words = list(segment.words)
         raw = text[segment.start:segment.end]
 
@@ -466,6 +644,7 @@ class _Parser:
             if word in OPENING:
                 state.keywords += 1
                 if word in HEADERS:
+                    self.values += [w.text for w in words]
                     return found
             elif word in CLOSING:
                 state.keywords = max(0, state.keywords - 1)
@@ -489,6 +668,7 @@ class _Parser:
     def _simple(self, text, words, segment, state, depth, reason, raw) -> list[Install]:
         env_names = []
         while words and ASSIGNMENT.match(words[0].text):
+            self.values.append(words[0].text)
             env_names.append(ASSIGNMENT.match(words.pop(0).text).group(1))
         if not words:
             state.tainted += [name for name in env_names if _installer_variable(name)]
@@ -499,87 +679,54 @@ class _Parser:
         # Wrappers in front of the program.
         while words and words[0].literal:
             name = _basename(words[0].text)
-            if name in ("sudo", "doas"):
-                words.pop(0)
-                while words and words[0].text.startswith("-"):
-                    option = words.pop(0).text
-                    if option == "--":
-                        break
-                    if option in ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T") and words:
-                        words.pop(0)
-            elif name == "env":
-                words.pop(0)
-                while words:
-                    option = words[0].text
-                    if option == "--":
-                        words.pop(0)
-                        break
-                    if ASSIGNMENT.match(option):
-                        env_names.append(ASSIGNMENT.match(words.pop(0).text).group(1))
-                    elif option in ("-u", "--unset"):
-                        words[:2] = []
-                    elif option in ("-C", "--chdir") or option.startswith("--chdir="):
-                        words[:1 if "=" in option else 2] = []
-                        cwd, cwd_problem = None, "env -C changes the directory"
-                    elif option in ("-S", "--split-string") or option.startswith("--split-string="):
-                        if mentions_installer(" ".join(w.text for w in words)):
-                            return [self._blocked("env", raw, cwd, "env -S hides the command in one string; CAVR does not read it")]
-                        return []
-                    elif option.startswith("-"):
-                        words.pop(0)
-                    else:
-                        break
-            elif name == "command":
-                words.pop(0)
-                if words and words[0].text in ("-v", "-V"):
-                    return []
-                if words and words[0].text == "-p":
-                    words.pop(0)
-            elif name == "exec":
-                words.pop(0)
-                while words and words[0].text in ("-c", "-l", "-a"):
-                    if words.pop(0).text == "-a" and words:
-                        words.pop(0)
-            elif name in ("nohup", "setsid"):
-                words.pop(0)
-            elif name == "time":
-                words.pop(0)
-                if words and words[0].text == "-p":
-                    words.pop(0)
-            elif name == "nice":
-                words.pop(0)
-                if words and words[0].text in ("-n", "--adjustment"):
-                    words[:2] = []
-                elif words and re.fullmatch(r"-\d+|--adjustment=.*|-n\d+", words[0].text):
-                    words.pop(0)
-            elif name == "timeout":
-                words.pop(0)
-                while words and words[0].text.startswith("-"):
-                    option = words.pop(0).text
-                    if option in ("-s", "--signal", "-k", "--kill-after") and words:
-                        words.pop(0)
-                if words:
-                    words.pop(0)  # the duration
-            elif name == "stdbuf":
-                words.pop(0)
-                while words and words[0].text.startswith("-"):
-                    option = words.pop(0).text
-                    if option in ("-i", "-o", "-e") and words:
-                        words.pop(0)
-            elif name in FEEDERS:
+            if name in FEEDERS:
                 rest = " ".join(word.text for word in words[1:])
                 if mentions_installer(rest):
                     return [self._blocked(name, raw, cwd, f"{name} supplies the install's arguments at run time; "
                                                           "CAVR cannot see what would be installed")]
                 return []
-            else:
+            if name == "time" and len(words) > 1 and (words[1].text in ("{", "!") or ASSIGNMENT.match(words[1].text)):
+                words.pop(0)  # the reserved word: `time { ...; }`, `time X=1 cmd`
+                while words and (words[0].text in ("{", "!") or ASSIGNMENT.match(words[0].text)):
+                    if ASSIGNMENT.match(words[0].text):
+                        env_names.append(ASSIGNMENT.match(words[0].text).group(1))
+                    reason = reason or ("inside a compound command" if words[0].text == "{" else None)
+                    state.braces += words.pop(0).text == "{"
+                continue
+            if name not in WRAPPERS:
                 break
+            spelled = list(words)
+            words.pop(0)
+            used, unknown = _skip_options(name, words)
+            if unknown is None and name in ("sudo", "doas", "env"):
+                while words and "=" in words[0].text and not words[0].text.startswith(("=", "-")):
+                    if not words[0].certain:
+                        unknown = words[0].text
+                        break
+                    self.values.append(words[0].text)
+                    env_names.append(words.pop(0).text.partition("=")[0])
+            if unknown is None and name == "timeout" and words:
+                unknown = None if words[0].certain else words[0].text
+                words.pop(0)  # the duration
+                if words and words[0].text == "--":
+                    words.pop(0)
+            if unknown is not None:
+                if mentions_installer(" ".join(word.text for word in spelled)) or mentions_installer(_glued(unknown)):
+                    return [self._blocked(name, raw, cwd, f"CAVR does not know `{unknown}` after {name}, so it cannot tell which "
+                                                          "command runs; run the install as a plain command")]
+                return []
+            if name == "command" and used & {"-v", "-V"}:
+                return []
+            if name == "env" and used & {"-C", "--chdir"}:
+                cwd, cwd_problem = None, "env -C changes the directory"
         if not words:
             return []
 
         program, args = words[0], words[1:]
-        if not program.literal:
-            if mentions_installer(program.text) or any(arg.literal and arg.text in INSTALL_WORDS for arg in args):
+        if not program.certain:
+            known = args and args[0].certain and args[0].text in PIP_HARMLESS | {"--version", "-V"}
+            if any(mentions_installer(word.text) for word in words) or any(arg.literal and arg.text in INSTALL_WORDS for arg in args) \
+                    or any(names_install(value) or (mentions_installer(value) and not known) for value in self.values):
                 return [self._blocked("?", raw, cwd, f"the program name is computed ({program.text}); "
                                                      "CAVR cannot tell what it runs")]
             return []
@@ -594,8 +741,14 @@ class _Parser:
             state.pending_cd = None
             return []
         state.pending_cd = None
-        if name == "export":
+        if name in ("set", "printf", "read", "mapfile"):
+            self.values += [arg.text for arg in args]  # `set -- pip install x; "$@"`, `printf -v c "pip install x"; $c`
+        if any(variable in STARTUP_VARIABLES for variable in env_names) and self._assigned():
+            return [self._blocked(name, raw, cwd, "BASH_ENV / ENV / PROMPT_COMMAND names commands a shell runs first, and the line "
+                                                  "names a package installer")]
+        if name in ("export", "declare", "typeset", "readonly", "local"):
             for arg in args:
+                self.values.append(arg.text)
                 variable = ASSIGNMENT.match(arg.text).group(1) if ASSIGNMENT.match(arg.text) else arg.text
                 if _installer_variable(variable):
                     state.tainted.append(variable)
@@ -605,9 +758,12 @@ class _Parser:
             script = _command_string(args)
             if script is not None:
                 if not script.literal:
-                    return ([self._blocked(key, raw, cwd, f"`{key} -c` runs a computed string")]
-                            if mentions_installer(script.text) else [])
-                return self.parse(script.text, cwd, depth + 1, f"inside `{key} -c`")
+                    if mentions_installer(raw) or any(mentions_installer(value) for value in self.values):
+                        return [self._blocked(key, raw, cwd, f"`{key} -c` runs a computed string")]
+                    return []
+                found = self.parse(script.text, cwd, depth + 1, f"inside `{key} -c`")
+                if found:
+                    return found
         if key in RUNNERS:
             found = self._runner(key, text, words, segment, state, depth, reason, raw, cwd)
             if found is not None:
@@ -617,50 +773,87 @@ class _Parser:
         context = _Context(text=text, segment=segment, raw=raw, cwd=cwd, cwd_problem=cwd_problem,
                            tainted=tainted, reason=reason, program=program, depth=depth)
 
-        if name in SHELLS:
+        if key in SHELLS:
             return self._shell(args, segment, context)
+        if name in (".", "source"):
+            return self._fed(name, args, context)
         if name == "eval":
             if not all(arg.literal for arg in args):
-                return [self._blocked("eval", raw, cwd, "eval of a computed string")] if mentions_installer(raw) else []
+                return [self._blocked("eval", raw, cwd, "eval of a computed string")] \
+                    if mentions_installer(raw) or mentions_installer(" ".join(arg.text for arg in args)) or any(mentions_installer(value) for value in self.values) else []
             return self.parse(" ".join(arg.text for arg in args), cwd, depth + 1, "inside eval")
         if PIP_PROGRAM.match(name):
             return self._pip(args, context, program.end)
         if PYTHON_PROGRAM.match(name):
             return self._python(args, context)
-        if name == "uv":
+        if key == "uv":
             return self._uv(args, context)
-        if name == "pipx":
+        if key == "pipx":
             return self._pipx(args, context)
-        if name == "poetry":
+        if key == "poetry":
             return self._poetry(args, context)
         if key in OTHER_INSTALLERS:
-            subcommands = OTHER_INSTALLERS[key]
-            sub_word = next((arg for arg in args if not arg.text.startswith("-")), None)
-            sub = sub_word.text if sub_word is not None else None
-            if sub_word is not None and not sub_word.literal:
-                return [self._blocked(key, raw, cwd, f"the {key} subcommand is computed; CAVR cannot tell what it does")]
-            if subcommands is None or (sub is not None and sub not in subcommands):
-                label = key if subcommands is None else f"{key} {sub}"
-                return [self._blocked(label, raw, cwd, f"{label} is not verified by CAVR (it verifies `pip install "
-                                                       "name==version`); use pip, or ask the user to run it")]
-        return []
+            return self._other(key, args, context)
+        return self._unknown_program(key, args, context)
+
+    def _other(self, key, args, context):
+        """conda, pipenv, pdm, hatch, ...: passes only a subcommand that is known to install nothing."""
+        subcommands = OTHER_INSTALLERS[key]
+        if subcommands is None:
+            sub, problem = None, f"{key} is not verified by CAVR (it verifies `pip install name==version`); use pip, or ask the user to run it"
+        else:
+            position, unknown = _subcommand(args, *_tool_options(key))
+            sub = args[position].text if position is not None else None
+            if unknown is not None:
+                problem = f"CAVR does not know the option {unknown} before the {key} subcommand" if _has_operand(args) else None
+            elif position is not None and not args[position].certain:
+                problem = f"the {key} subcommand is computed; CAVR cannot tell what it does"
+            elif sub is not None and sub not in subcommands:
+                problem = f"{key} {sub} is not verified by CAVR (it verifies `pip install name==version`); use pip, or ask the user to run it"
+            elif key == "pdm" and sub == "run" and any(arg.text.endswith(".py") for arg in args[position + 1:position + 2]):
+                problem = "`pdm run script.py` installs what the script declares; run it with `pdm run python script.py`"
+            else:
+                problem = None
+        return [self._blocked(f"{key} {sub}" if sub else key, context.raw, context.cwd, problem)] if problem else []
+
+    def _unknown_program(self, key, args, context):
+        """[] unless a program this module cannot read is given an install: `chronic pip install x`, `trap "pip install x" EXIT`."""
+        if (key in STDIN_RUNNERS or (key == "make" and any(arg.text == "-" for arg in args))) and mentions_installer(context.text):
+            return [self._blocked(key, context.raw, context.cwd, f"`{key}` reads commands CAVR cannot see, and this command line "
+                                                                 "names a package installer")]
+        first = next((arg.text for arg in args if not arg.text.startswith("-")), None)
+        if key == "git":
+            rest = args[2:] if args and args[0].text == "-C" else args
+            data = bool(rest) and rest[0].certain and rest[0].text in GIT_DATA
+        else:
+            data = key in DATA_PROGRAMS or (key == "gh" and first in GH_DATA)
+        said = " ".join(_without_substitutions(word) for word in args)
+        glued = any(names_install(_glued(arg.text)) for arg in args)
+        if data or not (glued or names_install(said)):
+            return []
+        return [self._blocked(key, context.raw, context.cwd, f"`{key}` is given a command that installs a package, and CAVR does not "
+                                                             f"know how {key} runs it; run the install as a plain command")]
 
     def _runner(self, key, text, words, segment, state, depth, reason, raw, cwd):
         """The installs run through runner `key`, [] for none, or None to read the command the normal way.
 
-        The runner's subcommand (`run`, `exec`) may come anywhere after its options (`docker compose exec`,
-        `hatch -e test run`). After it, every word that is an installer program is tried as the start of the command
-        it runs; a computed program that could be an install blocks; a STOP_PROGRAMS word ends the search. A runner
-        line that names an installer the search could not place blocks.
+        For an installer (`poetry run`) the subcommand must be the first word after known options; for the others it may
+        come anywhere (`docker compose exec`). After it, every word that is an installer program is tried as the start
+        of the command it runs; a computed program that could be an install blocks. A STOP_PROGRAMS word ends the search
+        unless it can be something else than the program (`docker exec node pip ...`, `conda run -n test pip ...`). A
+        runner line that names an installer the search could not place blocks.
         """
         subcommands = RUNNERS[key]
         start = 1
-        if subcommands is not None:
+        if key in HANDLED:
+            position, _ = _subcommand(words[1:], *_tool_options(key))
+            if position is None or not words[1 + position].certain or words[1 + position].text not in subcommands:
+                return None  # `poetry add`, `conda install`, ...: their own reading
+            start = position + 2
+        elif subcommands is not None:
             at = next((index for index, word in enumerate(words[1:], start=1)
                        if word.literal and word.text in subcommands), None)
             if at is None:
-                if key in HANDLED:
-                    return None  # `poetry add`, `conda install`, ...: their own reading
                 rest = " ".join(word.text for word in words[1:])
                 return [self._blocked(key, raw, cwd, f"`{key}` names a package installer in a form CAVR cannot read")] \
                     if mentions_installer(rest) else []
@@ -668,30 +861,33 @@ class _Parser:
         seen, blocked = False, []
         for index in range(start, len(words)):
             word = words[index]
-            if not word.literal:
+            if not word.certain:
                 later = [w for w in words[index + 1:] if w.literal]
                 if mentions_installer(word.text) or any(w.text in INSTALL_WORDS for w in later):
                     return [self._blocked(key, raw, cwd, f"the program run through `{key}` is computed ({word.text}); "
                                                          "CAVR cannot tell what it runs")]
                 continue
             program = _basename(word.text)
-            if program in STOP_PROGRAMS:
-                return blocked
+            if program in STOP_PROGRAMS and ((key in DIRECT_RUNNERS and index == start)
+                                             or not any(_installer_program(_basename(w.text)) for w in words[index + 1:])):
+                break
             if _installer_program(program):
                 seen = True
                 found = self._simple(text, words[index:], segment, state, depth, reason or f"run through `{key}`", raw)
                 if found and all(install.problem is None for install in found):
                     return found
-                # The word may not be the program at all (`flock /tmp/pip pip install`, `docker run --name pip img ls`).
-                watched = any(w.literal and w.text in ("install", *PIP_UNVERIFIED) for w in words[index + 1:])
-                blocked = blocked or [i for i in found if watched or not i.problem.endswith(UNKNOWN_SUBCOMMAND)]
-        if seen:
-            return blocked
-        if subcommands is None:
-            return None  # `strace -o log make`: nothing of an install; read it as usual
-        rest = " ".join(word.text for word in words[start:])
-        return [self._blocked(key, raw, cwd, f"`{key}` names a package installer in a form CAVR cannot read")] \
-            if mentions_installer(rest) else []
+                # The word may be an option's value, not the program (`flock /tmp/pip pip install`, `docker run --name pip img ls`).
+                certain = any(w.literal and w.text in ("install", *PIP_UNVERIFIED) for w in words[index + 1:]) \
+                    or not words[index - 1].text.startswith("-")
+                blocked = blocked or [i for i in found if certain or i.problem is None or not i.problem.endswith(UNKNOWN_SUBCOMMAND)]
+        else:
+            if not seen and subcommands is not None:
+                rest = " ".join(word.text for word in words[start:])
+                if mentions_installer(rest):
+                    return [self._blocked(key, raw, cwd, f"`{key}` names a package installer in a form CAVR cannot read")]
+            if not seen and subcommands is None:
+                return None  # `strace -o log make`: nothing of an install; read it as usual
+        return blocked or (None if key in HANDLED else [])
 
     # --- directories ----------------------------------------------------------------------------------------
 
@@ -721,55 +917,85 @@ class _Parser:
     # --- installers ---------------------------------------------------------------------------------------------
 
     def _shell(self, args, segment, context):
-        position, has_c, has_s = 0, False, False
-        while position < len(args) and args[position].text.startswith(("-", "+")) and args[position].text not in ("-", "--"):
-            option = args[position].text
-            if option in ("-o", "+o", "-O", "+O"):
-                position += 2
-                continue
-            if not option.startswith("--") and "c" in option[1:]:
-                has_c = True
-            if not option.startswith("--") and "s" in option[1:]:
-                has_s = True
-            position += 1
-        if position < len(args) and args[position].text == "--":
-            position += 1
+        position, has_c, has_s, unknown = 0, False, False, None
+        while position < len(args) and unknown is None:
+            word = args[position]
+            if word.text in ("-", "--"):
+                position += 1
+                break
+            if not word.text.startswith(("-", "+")):
+                break
+            option, equals, _ = word.text.partition("=")
+            values = 0  # words this option takes
+            if not word.certain:
+                unknown = word.text
+            elif option.startswith("--"):
+                values = 1 if option in SHELL_LONG_VALUES and not equals else 0
+                unknown = None if option in SHELL_LONG_VALUES or word.text in SHELL_LONG_FLAGS else word.text
+            else:
+                letters = word.text[1:]
+                values = sum(letter in "oO" for letter in letters)
+                unknown = None if set(letters) <= SHELL_LETTERS else word.text
+                has_c, has_s = has_c or "c" in letters, has_s or "s" in letters
+            if any(not value.certain for value in args[position + 1:position + 1 + values]):
+                unknown = word.text
+            position += 1 + values
         name = _basename(context.program.text)
+        if unknown is not None:
+            if mentions_installer(context.raw) or self._assigned():
+                return [self._blocked(name, context.raw, context.cwd, f"CAVR does not know `{unknown}` after {name}")]
+            return []
         if has_c:
             if position >= len(args):
                 return []
-            script = args[position]
+            script, rest = args[position], " ".join(arg.text for arg in args[position + 1:])
+            if mentions_installer(rest):
+                return [self._blocked(name, context.raw, context.cwd, f"`{name} -c` is given a package installer as an argument ($0, $1, ...)")]
             if not script.literal:
-                if mentions_installer(script.text):
+                if mentions_installer(script.text) or (script.text.startswith(("$", "`")) and self._assigned()):
                     return [self._blocked(name, context.raw, context.cwd, f"`{name} -c` runs a computed string")]
                 return []
             return self.parse(script.text, context.cwd, context.depth + 1, f"inside `{name} -c`")
+        return self._fed(name, args[position:], context, has_s)
+
+    def _assigned(self) -> bool:
+        return any(mentions_installer(value) for value in self.values)
+
+    def _fed(self, name, operands, context, reads_stdin=False):
+        """A shell (or `.` / `source`) that reads its commands from a script file, a here-document or standard input."""
         found, fed = [], False
-        for op, target in segment.redirects:
+        for op, target in context.segment.redirects:
             body = op.body if op.value in HEREDOCS else target.text if op.value == "<<<" else None
             if body is not None:
                 fed = True
                 found += self.parse(body, context.cwd, context.depth + 1, f"inside a here-document fed to {name}")
-        reads_stdin = has_s or position >= len(args) or args[position].text == "-"
+        script = operands[0] if operands else None
+        if script is not None and not script.literal and (script.subs or script.text.startswith(("$", "`"))) \
+                and (names_install(" ".join(word.text for word in operands)) or self._assigned()):
+            return found + [self._blocked(name, context.raw, context.cwd, f"`{name}` reads computed commands that name a package installer")]
+        reads_stdin = reads_stdin or script is None or bool(STDIN_FILE.match(script.text))
         if reads_stdin and not fed and mentions_installer(context.text):
             found.append(self._blocked(name, context.raw, context.cwd,
                                        f"`{name}` reads its commands from a pipe or stdin, which CAVR cannot see, and "
                                        "this command line names a package installer"))
-        return found
+        return found or self._unknown_program(name, operands, context)
 
     def _pip(self, args, context, program_end, tool="pip"):
-        position, unknown = self._subcommand_position(args)
+        position, unknown = _subcommand(args, PIP_GLOBAL_FLAGS, PIP_GLOBAL_VALUES, PIP_SHORT_FLAGS)
         watched = next((arg.text for arg in args if arg.literal and arg.text in ("install", *PIP_UNVERIFIED)), None)
         if unknown is not None:
             # An option this parser does not know may take the next word as its value: what comes after is a guess.
-            if watched is None:
+            if not _has_operand(args):
                 return []
-            return [self._blocked(tool, context.raw, context.cwd, f"`{tool} {watched}` comes after the option {unknown}, which "
+            label = f"{tool} {watched}" if watched else tool
+            return [self._blocked(tool, context.raw, context.cwd, f"`{label}` comes after the option {unknown}, which "
                                                                   "CAVR does not know; put options after the subcommand")]
-        if position is not None and not args[position].literal:
+        if position is not None and not args[position].certain:
             return [self._blocked(tool, context.raw, context.cwd, f"the {tool} subcommand is computed "
                                                                   f"({args[position].text}); CAVR cannot tell what it does")]
         sub = args[position].text if position is not None else None
+        if sub == "config" and any(not arg.literal or arg.text == "edit" for arg in args[position + 1:]):
+            return [self._blocked(tool, context.raw, context.cwd, f"`{tool} config edit` runs an editor command CAVR cannot read")]
         if sub is None or sub in PIP_HARMLESS:
             return []
         if not all(arg.literal for arg in args):
@@ -784,21 +1010,6 @@ class _Parser:
         return [self._install(tool, ["pip", *(arg.text for arg in args)], context, program_end,
                               args[-1].end if args else program_end)]
 
-    @staticmethod
-    def _subcommand_position(args):
-        """(position of the subcommand or None, the first option this parser does not know or None)."""
-        position = 0
-        while position < len(args) and args[position].text.startswith("-"):
-            option = args[position].text
-            name, equals, _ = option.partition("=")
-            if name in PIP_GLOBAL_VALUES:
-                position += 1 if equals else 2
-            elif not equals and (option in PIP_GLOBAL_FLAGS or PIP_SHORT_FLAGS.fullmatch(option)):
-                position += 1
-            else:
-                return None, option
-        return (position if position < len(args) else None), None
-
     def _python(self, args, context):
         position = 0
         while position < len(args):
@@ -809,7 +1020,8 @@ class _Parser:
             if option.startswith("--") and any(arg.text.startswith("-m") for arg in args) and mentions_installer(context.raw):
                 return [self._blocked("python", context.raw, context.cwd, f"the option {option} before -m is not known to CAVR")]
             if not option.startswith("-") or option == "-" or option.startswith("--"):
-                return []  # a script, stdin, or --version / --help
+                # a script, stdin, or --version / --help; `python .../site-packages/pip install x` is an install
+                return self._unknown_program("python", args[position:], context)
             letters = option[1:]
             for index, letter in enumerate(letters):
                 if letter in "WX":
@@ -831,15 +1043,23 @@ class _Parser:
                         return [self._blocked("python -m", context.raw, context.cwd,
                                               f"the module is computed ({module_word.text}); CAVR cannot tell what it "
                                               "runs")] if computed or mentions_installer(context.raw) else []
-                    if module == "pip":
+                    if module.removesuffix(".__main__") == "pip":
                         return self._pip(rest, context, module_word.end)
-                    if module == "uv":
+                    top = module.partition(".")[0]
+                    if top == "uv":
                         return self._uv(rest, context)
-                    if module == "pipx":
+                    if top == "pipx":
                         return self._pipx(rest, context)
-                    if module == "poetry":
+                    if top == "poetry":
                         return self._poetry(rest, context)
-                    return []
+                    if top in PYTHON_MODULES:
+                        return self._other(PYTHON_MODULES[top], rest, context)
+                    if top == "pip":
+                        return [self._blocked("python -m", context.raw, context.cwd, f"`python -m {module}` is not a form of pip CAVR reads")]
+                    if top == "venv" and any(not arg.literal or arg.text.startswith("--upgrade-") for arg in rest):
+                        return [self._blocked("python -m venv", context.raw, context.cwd, "`venv --upgrade-deps` (or a computed argument) "
+                                                                                          "installs packages CAVR does not verify")]
+                    return self._unknown_program("python -m " + module, rest, context)
             else:
                 position += 1
         return []
@@ -867,7 +1087,7 @@ class _Parser:
                 return []
             return [self._blocked(f"uv pip {pip_sub}", context.raw, context.cwd, f"`uv pip {pip_sub}` is not verified by CAVR")]
         options = {arg.text for arg in args[1:]}
-        if sub in UV_HARMLESS or (sub in UV_FROZEN_HARMLESS and "--frozen" in options) or (sub == "venv" and "--seed" not in options) \
+        if sub in UV_HARMLESS or (sub in UV_FROZEN_HARMLESS and "--frozen" in options) or (sub == "venv" and not context.tainted and all(arg.literal and not arg.text.startswith("--seed") for arg in args)) \
                 or (sub == "version" and len(args) == 1):
             return []
         return [self._blocked(f"uv {sub}", context.raw, context.cwd,
@@ -925,16 +1145,13 @@ class _Parser:
         return [install]
 
     def _poetry(self, args, context):
-        position = 0
-        while position < len(args) and args[position].text.startswith("-"):
-            option = args[position].text
-            if option.split("=")[0] in ("-C", "--directory", "-P", "--project"):
-                return [self._blocked("poetry", context.raw, context.cwd, "`poetry -C/--directory/--project` changes "
-                                                                          "the project CAVR would check")]
-            position += 1
-        if position >= len(args):
+        position, unknown = _subcommand(args, *_tool_options("poetry"))
+        if unknown is not None:
+            return [self._blocked("poetry", context.raw, context.cwd, f"CAVR does not know the option {unknown} before the poetry "
+                                                                      "subcommand")] if _has_operand(args) else []
+        if position is None:
             return []
-        if not args[position].literal:
+        if not args[position].certain:
             return [self._blocked("poetry", context.raw, context.cwd, "the poetry subcommand is computed")]
         sub = args[position].text
         if sub in POETRY_HARMLESS:
@@ -943,6 +1160,9 @@ class _Parser:
             return [self._blocked(f"poetry {sub}", context.raw, context.cwd,
                                   f"`poetry {sub}` can install from Poetry's own resolution or lockfile, which CAVR does "
                                   "not verify; ask the user to run it")]
+        if any(arg.text.split("=")[0] in ("-C", "--directory", "-P", "--project") for arg in args[:position]):
+            return [self._blocked("poetry", context.raw, context.cwd, "`poetry -C/--directory/--project` changes "
+                                                                      "the project CAVR would check")]
         rest = args[position + 1:]
         if not all(arg.literal for arg in rest):
             return [self._blocked("poetry", context.raw, context.cwd, "an argument is computed")]
@@ -1022,8 +1242,8 @@ def _segments(tokens) -> list[_Segment]:
                 raise ParseError(f"`{token.value}` has no target")
             target = tokens[position]
             position += 1
-            if words and words[-1].end == token.start and words[-1].text.isdigit():
-                words.pop()  # a file descriptor number: `2>&1`
+            if words and words[-1].end == token.start and not words[-1].quoted and re.fullmatch(r"[0-9]+|\{\w+\}", words[-1].text):
+                words.pop()  # a file descriptor: `2>&1`, `{fd}>log`
             start = token.start if start is None else start
             redirects.append((token, target))
             continue
@@ -1048,12 +1268,103 @@ def _installer_program(name: str) -> bool:
         or key in OTHER_INSTALLERS or key in SHELLS
 
 
+def _ansi(match) -> str:
+    """One escape of $'...': \\x70, \\160, \\u0070; the control characters as a blank."""
+    code = match.group(1)
+    if code[0] in "xuU" and len(code) > 1:
+        return chr(min(int(code[1:], 16), 0x10FFFF))
+    if code[0] in "01234567":
+        return chr(int(code, 8) & 0xFF)
+    return " " if code in "abeEfnrtv" else code
+
+
+def _skip_options(name, words):
+    """Take the options of wrapper `name` off `words`. Returns (the options seen, the first word CAVR does not know or None)."""
+    known, used = WRAPPERS[name], set()
+    while words and words[0].text.startswith("-"):
+        word = words.pop(0)
+        if not word.certain:
+            return used, word.text
+        if word.text == "--":
+            break
+        if name == "env" and word.text == "-" or name == "nice" and re.fullmatch(r"-[0-9]+", word.text):
+            continue
+        option, equals, _ = word.text.partition("=")
+        if option.startswith("--"):
+            used.add(option)
+            takes = option in known.long_values and not equals
+            if option not in known.long_values | known.long_flags:
+                return used, word.text
+        else:
+            takes = False
+            for index, letter in enumerate(word.text[1:], start=1):
+                used.add("-" + letter)
+                if letter in known.values:
+                    takes = index == len(word.text) - 1  # else the rest of the word is the value
+                    break
+                if letter not in known.flags:
+                    return used, word.text
+            if word.text == "-":
+                return used, word.text
+        if takes:
+            if not words or not words[0].certain:
+                return used, word.text
+            words.pop(0)
+    return used, None
+
+
+def _subcommand(args, flags, values, short=re.compile(r"-[qv]+")):
+    """(position of the subcommand or None, the first option that is not known or None).
+
+    A value that is not certain to be one word (`$X`, `{a,b}`) makes its option unknown: the shell may pass on more.
+    """
+    position = 0
+    while position < len(args) and args[position].text.startswith("-"):
+        word = args[position]
+        name, equals, _ = word.text.partition("=")
+        if not word.certain:
+            return None, word.text
+        if name in values:
+            if not equals and position + 1 < len(args) and not args[position + 1].certain:
+                return None, word.text
+            position += 1 if equals else 2
+        elif not equals and (word.text in flags or short.fullmatch(word.text)):
+            position += 1
+        else:
+            return None, word.text
+    return (position if position < len(args) else None), None
+
+
+def _tool_options(key):
+    flags, values = TOOL_OPTIONS.get(key, (set(), set()))
+    return flags | COMMON_FLAGS, values
+
+
+def _has_operand(args) -> bool:
+    return any(not arg.certain or not arg.text.startswith("-") for arg in args)
+
+
+def _without_substitutions(word) -> str:
+    """The word's text without the $(...) bodies, which are read on their own."""
+    text = word.text
+    for body in word.subs:
+        text = text.replace(body, "")
+    return text
+
+
+def _glued(text: str) -> str:
+    """`-c"pip install x"` with the option letters taken off in every way: " cpip install x", " pip install x", ..."""
+    return " ".join(text[index:] for index in range(1, min(len(text), 8))) if text.startswith("-") else ""
+
+
 def _command_string(args):
-    """The string of `-c STRING` / `--command=STRING` / `-qc STRING` among `args`, or None."""
+    """The string of `-c STRING` / `-cSTRING` / `--command=STRING` / `-qc STRING` among `args`, or None."""
     for index, arg in enumerate(args):
         text = arg.text
         if text.startswith(("--command=", "--session-command=")):
             return _Word(text.partition("=")[2], arg.start, arg.end, arg.literal, arg.subs)
+        if text.startswith("-c") and len(text) > 2:
+            return _Word(text[2:], arg.start, arg.end, arg.literal, arg.subs)
         if text in ("-c", "--command", "--session-command") or (text.startswith("-") and not text.startswith("--")
                                                                  and text.endswith("c")):
             return args[index + 1] if index + 1 < len(args) else None

@@ -12,10 +12,16 @@ What is compared, per kind of file (`dependency_kind`):
     and the base config's  verified, as the gate's verify "changed" does
     requirements_files     (manifest_parser.capture_requirements_edit)
     dependencies.lock.json a change re-checks every line of the base config's requirements files
+    a file one of them     the same: `-r` in a file that did not change itself (`included`); `-c` files are UNRESOLVED
+    includes
     pyproject.toml         UNRESOLVED when anything changed outside what is known to name no dependency
                            (`HARMLESS_TOOLS`, `HARMLESS_PROJECT_KEYS`): CAVR does not verify pyproject dependencies
     poetry.lock, uv.lock,  a change is UNRESOLVED: not verified by CAVR
-    Pipfile, setup.py, ...
+    pylock.toml, *constraints*.txt, *requirements*.in, Pipfile, setup.py, ...
+
+Which files are dependency files may not depend on a policy that cannot be read: the names in the base's config count,
+and those in `.asent/config.json` of HEAD, the index and the working tree (`local_requirements_files`). What is allowed
+is still only the base's policy.
 
 The base and the policy are the remote-tracking base branch's (`base_policy.read_base_policy`). With `staged` the
 project (lockfile, code for the capability contract) is the index itself, exported blob by blob, so the working tree
@@ -29,7 +35,9 @@ rule, reason, osv_ids, deep, repair. `check` never raises.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
+import re
 import subprocess
 import tempfile
 import tomllib
@@ -41,6 +49,7 @@ from backend.cavr.local_run import CLOCK, DEADLINE_SECONDS, SETTINGS, LocalRun, 
 SCHEMA = "asent.check.v1"
 LOCKFILE = "dependencies.lock.json"
 UNSUPPORTED = {"poetry.lock", "uv.lock", "pdm.lock", "Pipfile", "Pipfile.lock", "setup.py", "setup.cfg"}
+UNSUPPORTED_PATTERNS = ("pylock.toml", "pylock.*.toml", "*constraints*.txt", "*requirements*.in")
 ORDER = ("REJECTED", "BLOCK", "UNRESOLVED", "VERIFIED")
 EXIT_CODES = {"VERIFIED": 0, "REJECTED": 1, "BLOCK": 1, "UNRESOLVED": 2}
 # What in pyproject.toml is known to name no dependency. Everything else counts, also a table nobody knew when this was
@@ -48,9 +57,12 @@ EXIT_CODES = {"VERIFIED": 0, "REJECTED": 1, "BLOCK": 1, "UNRESOLVED": 2}
 HARMLESS_PROJECT_KEYS = {"name", "version", "description", "readme", "license", "license-files", "authors", "maintainers", "keywords",
                          "classifiers", "urls", "scripts", "gui-scripts", "entry-points", "requires-python"}
 HARMLESS_TOOLS = {"ruff", "pytest", "mypy", "black", "isort", "coverage", "pylint", "flake8", "pyright", "basedpyright", "bandit",
-                  "codespell", "towncrier", "commitizen", "semantic_release", "bumpversion", "vulture", "interrogate",
+                  "codespell", "towncrier", "vulture", "interrogate",
                   "pydocstyle", "typos", "autopep8", "yapf", "docformatter"}
 MAX_FILE_BYTES = 1_000_000
+MAX_INCLUDES = 200
+CONFIG = ".asent/config.json"
+INCLUDE = re.compile(r"^\s*(?:(-r|--requirement)|(-c|--constraint))(?:\s+|\s*=\s*|(?<=-[rc]))(\S+)", re.MULTILINE)
 GIT_TIMEOUT = 60
 
 
@@ -67,7 +79,10 @@ def dependency_kind(name: str) -> str | None:
         return "pyproject"
     if name == LOCKFILE:
         return "lockfile"
-    return "unsupported" if path.name in UNSUPPORTED else None
+    if path.name in UNSUPPORTED or any(fnmatch.fnmatchcase(path.name, pattern) for pattern in UNSUPPORTED_PATTERNS) \
+            or (path.suffix == ".in" and "requirements" in path.parts[:-1]):
+        return "unsupported"
+    return None
 
 
 def check(start, files=None, staged: bool = False, settings=None, deadline: float | None = None) -> dict:
@@ -103,7 +118,8 @@ def render(report: dict) -> str:
         lines.append(f"Policy: {report['policy']}.")
     if report["time"]:
         lines.append(report["time"])
-    return "\n".join(lines) + "\n"
+    text = "\n".join(lines) + "\n"
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")  # a file name that is not text must not stop the print
 
 
 # --- internals ---------------------------------------------------------------------------------------------------
@@ -120,23 +136,29 @@ def _check(start: Path, files, staged: bool, settings: dict, started: float, dea
     report["repository"] = str(top)
     policy = (settings["policy_reader"] or read_base_policy)(top)
     report["base"] = policy.get("base")
-    configured = set(policy.get("requirements_files") or [])
-    kind = lambda name: "requirements" if name in configured else dependency_kind(name)
+    local, config_readable = local_requirements_files(top)
+    kinds = included(top, {*(policy.get("requirements_files") or []), *local}, staged)
+    kind = lambda name: kinds.get(name) or dependency_kind(name)
     asked = None if files is None else [_asked(top, start, name, kind) for name in files]
     if staged:
         head = _git(top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", check=False).decode().strip()
         before = head or _git(top, "hash-object", "-t", "tree", "--stdin", input=b"").decode().strip()
         changed = _names(_git(top, "diff-index", "--cached", "--name-only", "-z", "--no-renames", before))
         names = [name for name in changed if kind(name) and (asked is None or name in asked)]
+        unknown = [name for name in changed if not kind(name)]
     else:
         before = (policy.get("base") or {}).get("sha")
         names = asked if asked is not None else _changed(top, before, kind)
+        unknown = [] if asked is not None else _changed(top, before, lambda name: not kind(name))
     for name in asked or []:
         in_git = _git(top, "ls-files", "-z", "--", name) if staged else b""
         in_base = _git(top, "ls-tree", "-z", "--full-tree", before, "--", name) if before else b""
         if not in_git and not in_base and (staged or not os.path.lexists(top / name)):
             raise CheckError(f"{name}: no such file, neither {'staged nor in HEAD' if staged else 'here nor in the base'}")
     report["files"] = []
+    if policy["result"] != "OK" and not config_readable and unknown:
+        raise CheckError(f"neither the base policy ({policy['reason']}) nor {CONFIG} can be read, so which of the changed files are "
+                         "dependency files is not known")
     if not names:
         report.update(status="VERIFIED", exit_code=0, reasons=["no dependency file " + ("is staged" if staged else "changed")])
         return report
@@ -319,6 +341,65 @@ def _dependency_tables(document: dict) -> dict:
         if value not in ({}, None):
             left[key] = value
     return left
+
+
+def local_requirements_files(top: Path) -> tuple[set[str], bool]:
+    """The requirements files `.asent/config.json` of HEAD, the index and the working tree name, and whether all were readable."""
+    texts, names, readable = [], set(), True
+    for spec in (f"HEAD:{CONFIG}", f":{CONFIG}"):
+        if _git(top, "rev-parse", "--verify", "--quiet", spec, check=False):
+            texts.append(_git(top, "cat-file", "blob", spec, check=False))
+    path = top / CONFIG
+    if os.path.lexists(path):
+        try:
+            texts.append(path.read_bytes() if path.resolve() == path else b"")
+        except OSError:
+            readable = False
+    for text in texts:
+        try:
+            names |= {PurePosixPath(name).as_posix() for name in json.loads(text)["modules"]["CAVR"]["requirements_files"]}
+        except KeyError:
+            pass  # it names none
+        except (ValueError, TypeError, RecursionError):
+            readable = False
+    return names, readable
+
+
+def included(top: Path, configured: set[str], staged: bool) -> dict[str, str]:
+    """name -> kind for the configured files and every file that requirements files include, followed over several steps."""
+    tracked = _names(_git(top, "ls-files", "-z")) + ([] if staged else _names(_git(top, "ls-files", "-z", "--others", "--exclude-standard",
+                                                                                 user_config=True)))
+    kinds = dict.fromkeys(configured, "requirements")
+    waiting = sorted({*configured, *(name for name in tracked if dependency_kind(name) == "requirements")})
+    seen = set(waiting)
+    while waiting:
+        name = waiting.pop()
+        for flag, _, target in INCLUDE.findall(_text(top, name, staged)):
+            path = os.path.normpath(os.path.join(os.path.dirname(name), target.strip("'\"")))
+            if path.startswith(("..", "/")) or "://" in target or path in seen:
+                continue
+            if len(seen) >= MAX_INCLUDES + len(tracked):
+                raise CheckError("the requirements files include too many files")
+            seen.add(path)
+            kinds[path] = "requirements" if flag else "unsupported"
+            waiting.append(path)
+    return kinds
+
+
+def _text(top: Path, name: str, staged: bool) -> str:
+    """The new version of a file for finding includes only; what cannot be read is refused when the file itself is checked."""
+    if staged:
+        data = _git(top, "cat-file", "blob", f":{name}", check=False)
+    else:
+        path = top / name
+        try:
+            data = b""
+            if path.is_file() and path.resolve() == path:
+                with open(path, "rb") as handle:
+                    data = handle.read(MAX_FILE_BYTES)
+        except OSError:
+            data = b""
+    return data.decode("utf-8", "replace")
 
 
 def _asked(top: Path, start: Path, name, kind) -> str:

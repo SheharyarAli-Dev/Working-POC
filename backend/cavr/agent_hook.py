@@ -62,7 +62,7 @@ CARRIED_OPTIONS = {"--user", "--target", "--prefix", "--root", "--upgrade", "--f
                    "--quiet", "--verbose", "--no-warn-script-location", "--no-warn-conflicts", "--break-system-packages",
                    "--no-cache-dir", "--cache-dir", "--dry-run", "--compile", "--no-compile", "--proxy", "--cert",
                    "--client-cert", "--timeout", "--retries", "--resume-retries", "--progress-bar", "--log", "--no-color",
-                   "--require-virtualenv", "--root-user-action", "--report", "--python", "--exists-action"}
+                   "--require-virtualenv", "--root-user-action", "--report", "--exists-action"}
 # Options the pinned form already decides; they are dropped. Every other option makes the install not rewritable.
 REDUNDANT_OPTIONS = {"--no-deps", "--require-hashes", "--isolated", "--disable-pip-version-check", "--no-input", "--pre",
                      "--prefer-binary", "--only-binary", "--no-build-isolation", "--use-pep517", "--no-use-pep517",

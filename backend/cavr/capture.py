@@ -41,8 +41,8 @@ from packaging.utils import canonicalize_name
 MAX_REQUIREMENTS_FILE_BYTES = 1_000_000
 MAX_REQUIREMENTS_FILES = 100
 
-PIP_PROGRAM = re.compile(r"^pip(\d+(\.\d+)?)?(\.exe)?$", re.IGNORECASE)
-PYTHON_PROGRAM = re.compile(r"^(python(\d+(\.\d+)?)?|py)(\.exe)?$", re.IGNORECASE)
+PIP_PROGRAM = re.compile(r"^pip(\d+(\.\d+)?t?)?(\.exe)?$", re.IGNORECASE)
+PYTHON_PROGRAM = re.compile(r"^(python(\d+(\.\d+)?t?)?w?|pypy(\d+(\.\d+)?)?|py)(\.exe)?$", re.IGNORECASE)
 VCS_PREFIX = re.compile(r"^(git|hg|svn|bzr)\+", re.IGNORECASE)
 COMMENT = re.compile(r"(^|\s+)#.*$")
 URL_CREDENTIALS = re.compile(r"(?<=://)[^/\s@]*@")

@@ -206,7 +206,7 @@ function checkOnSave(): vscode.Disposable[] {
       if (!folder || !vscode.workspace.isTrusted) throw new Error("the folder is not open or not trusted");
       const cwd = folder.uri.fsPath;
       const result = await runAsent(asentCommand(folder), checkArgs(cwd, path.relative(cwd, file)), { cwd, timeoutMs: CHECK_TIMEOUT_MS, signal });
-      return readCheck(result.json);
+      return readCheck(result.json, path.relative(cwd, file));
     },
     result: (file, report) => {
       const found = checkProblems(report);

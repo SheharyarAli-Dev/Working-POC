@@ -14,25 +14,24 @@ if command -v "$asent" >/dev/null 2>&1; then
   output=$("$asent" check --staged 2>&1)
   status=$?
   [ "$status" -eq 0 ] && exit 0
-  case "$output" in
-    "CAVR check: "*)
-      printf '%s\n' "$output" >&2
-      if [ "$status" -eq 1 ]; then
-        echo "ASENT blocked this commit: a staged dependency is rejected or not allowed (see above)." >&2
-      else
-        echo "ASENT blocked this commit (fail-closed): CAVR could not decide (see above)." >&2
-      fi
-      exit 1 ;;
-  esac
+  if printf '%s\n' "$output" | LC_ALL=C grep -q '^CAVR check: '; then # the report, also when a warning was printed first
+    printf '%s\n' "$output" >&2
+    if [ "$status" -eq 1 ]; then
+      echo "ASENT blocked this commit: a staged dependency is rejected or not allowed (see above)." >&2
+    else
+      echo "ASENT blocked this commit (fail-closed): CAVR could not decide (see above)." >&2
+    fi
+    exit 1
+  fi
   why="\`$asent check --staged\` could not run (exit $status; an older asent needs upgrading)"
 else
   why="the asent command is not installed"
 fi
 
-# Without an answer from asent: one name per line (NUL-separated, so git quotes nothing). If git fails, a name that
-# matches is printed instead, so that the commit is blocked.
-staged=$({ git diff --cached --name-only --no-renames --no-ext-diff -z || printf 'requirements.txt'; } | LC_ALL=C tr '\000' '\n') || staged=requirements.txt
-dependency='(^|/)([^/]*requirements[^/]*\.txt|pyproject\.toml|poetry\.lock|uv\.lock|pdm\.lock|Pipfile|Pipfile\.lock|setup\.py|setup\.cfg)$|(^|/)requirements/(.*/)?[^/]*\.txt$|^dependencies\.lock\.json$'
+# Without an answer from asent: one name per line (NUL-separated, so git quotes nothing; a newline in a name becomes ?).
+# If git fails, a name that matches is printed instead, so that the commit is blocked.
+staged=$({ git diff --cached --name-only --no-renames --no-ext-diff -z || printf 'requirements.txt'; } | LC_ALL=C tr '\n\000' '?\n') || staged=requirements.txt
+dependency='(^|/)([^/]*requirements[^/]*\.(txt|in)|[^/]*constraints[^/]*\.txt|pylock(\.[^/]*)?\.toml|pyproject\.toml|poetry\.lock|uv\.lock|pdm\.lock|Pipfile|Pipfile\.lock|setup\.py|setup\.cfg)$|(^|/)requirements/(.*/)?[^/]*\.(txt|in)$|^dependencies\.lock\.json$'
 printf '%s\n' "$staged" | LC_ALL=C grep -Eq "$dependency"
 [ "$?" -eq 1 ] && exit 0 # grep says 1 only for "no line matches"; an error is not a pass
 cat >&2 <<MESSAGE

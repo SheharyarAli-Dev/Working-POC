@@ -7527,3 +7527,80 @@ Commit 8 changes only `vscode-asent/` and its fixture generator (25 generator te
    findings were exactly that.
 2. **How was the pip.conf hole found, and how do you know it is closed?** In the review; a real pip installed the extra
    package before the fix and does not after it (two tests run that case).
+
+## Step H-10 — Review of the fix commits (2026-11-29)
+
+### Ch 6 Implementation
+
+- `agent_command.py`: `WRAPPERS` (the options of sudo, env, timeout, ...) and `_skip_options`; `_subcommand` with
+  `TOOL_OPTIONS` (options before a subcommand); `_unknown_program` (a program this module cannot read that is given an
+  install); `_other` (conda, pipenv, hatch, ...); `_fed` (shells, `.`, `source`); `_Lexer._skip`, `_match_paren`,
+  `_match_brace`, `expansions`, `_heredoc` (nested quotes, `${...}`, `$((...))`, here-document bodies).
+- Algorithm: an option or form that is not listed makes the command unreadable; an unreadable command that names an
+  installer is blocked. A glob, brace expansion or variable is "not certain to be one word" (`_Word.certain`).
+- `capture.py`: `python3.13t`, `pip3.13t`, `pypy`. `asent-check.sh` version 4: the same installer list as the parser.
+- `local_check.py`: `local_requirements_files` (the names in HEAD, index and working tree), `included` (`-r` files),
+  `UNSUPPORTED_PATTERNS`. `local_run.clean_git_environment`: drops every `GIT_*` variable that is not listed as kept.
+- `pre-commit.sh`: the report decides also after a warning; a newline in a name becomes `?`. `git_hooks`: `_calls_ours`
+  (executable, exact line, both hooks), `_forget_if_changed`, the opt-out first.
+- `agent_hook_install`, `venv_guard`: bytes and `SHIPPED` SHA-256 (`same_text`); `json_text`, private temporary files.
+- `asent_pip_guard.passes`; `vscode-asent` `readCheck(value, file)` refuses a partial report.
+
+### Design decisions
+
+- **Unknown blocks only when an installer is named**: `sudo --new ls` still runs. Alternative (block every unknown wrapper
+  form) would make the shell unusable.
+- **The local config only widens which files are checked**; what is allowed stays the base policy's.
+- **An edited asent-check.sh or guard is refused, not overwritten**; earlier releases are known by SHA-256.
+- **`--python` is not carried** into the pinned install: pip accepts it only before the subcommand, so the rewrite failed.
+
+### Requirements covered
+
+- FR-1 (capture): `test_an_install_is_never_read_as_no_install`, `test_more_forms_are_never_read_as_no_install`.
+- NFR fail closed: `test_a_configured_file_counts_also_when_the_base_policy_cannot_be_read`, "refuses a partial report".
+- NFR usability: `test_commands_without_an_install_still_pass`, `test_a_known_wrapper_option_leaves_a_rewritable_install`.
+
+### Ch 7 Test cases
+
+| Test ID | Purpose | Input | Expected | Result |
+|---|---|---|---|---|
+| `test_cavr_agent_command.py` | parser | the reviewer's forms, and forms probed while fixing | never "no install" | pass |
+| same | no false alarm | harmless commands; text the shell does not expand | pass untouched | pass |
+| `test_cavr_agent_hook.py` | rewritten installs | 13 wrappers, real pip | only the verified files installed | pass |
+| `test_cavr_git_hooks.py` | hooks | a warning before the report, newline names, modes, GIT_DIR, stale marker | as listed | pass |
+| `test_cavr_check_cli.py` | check | unreadable policy, local config, includes, pylock / constraints | never VERIFIED | pass |
+| `test_cavr_agent_hook_install.py`, `test_cavr_venv_guard.py` | files | edited, CR / CRLF, older releases, non-UTF-8, modes | as listed | pass |
+| `check.test.ts` | Problems | empty, foreign, partial or inconsistent reports | CheckError | pass |
+| Suites | regression | CAVR + CLI; `npm test`; VS Code host | all pass | 3784 passed, 96 skipped; 147; trusted 19, untrusted 7 |
+
+### Defects found and fixed
+
+- 129 of 136 parser forms that should not pass did pass before the fix (128 on master; now in `HIDDEN`); the new tests for the
+  other files failed on the old code. Also in the merged PR 1 hook: wrappers with other options, `bash -euo pipefail -c`,
+  `${X:-$(...)}`, here-document bodies, `conda run -n test`.
+- `test_git_variables_of_another_repository_are_not_written_to[init]`: `asent init` wrote into the repository GIT_DIR named.
+- `test_pip_commands_that_install_nothing_still_pass` no longer lists `pip --new-option 5 list`: it is blocked now.
+- Review (cavr-reviewer): 1 pass over `7bec465`, `1909fa9`, `cf3d299`; Fix first; 22 BLOCKER, 9 MAJOR, 9 MINOR; all fixed
+  except MINOR 9 (length of `agent_command.py`, partly); these fixes were not re-reviewed.
+
+### Known limitations / deferred
+
+- `python -c`, scripts, `setup.py`, `python -m build`, `ssh host pip install` are not read
+  (`test_documented_limits_of_the_parser`). A program in `DATA_PROGRAMS` made to run something by its own options is not seen.
+- Text that names an install, given to a program CAVR does not know (`sed -n '/pip install/p'`), is blocked.
+- `hatch run` and `pdm run script.py` are blocked: they install dependencies CAVR does not verify.
+- VS Code does not check a file on save that is a dependency file only because another one includes it.
+
+### Tool disclosure (Ch 8.7)
+
+- **Generated by Claude Code:** the fixes, tests and notes. **Found by:** the cavr-reviewer agent and probing by Claude
+  Code. **Verified by:** the tests above.
+
+### Supervisor Q&A prep
+
+1. **What happens with a wrapper option the parser does not know?** If the line names an installer it blocks: the next word
+   could be the option's value or the program, and guessing wrong would hide the install.
+2. **Which files are checked when the base policy cannot be read?** Those the local configs name and the usual names; the
+   result is UNRESOLVED, never VERIFIED.
+3. **How do you know a rewritten line holds no second install?** Every part is parsed (also substitutions and here-document
+   bodies), and one that is not VERIFIED blocks the whole line (`test_every_part_of_a_mixed_line_is_reported`).

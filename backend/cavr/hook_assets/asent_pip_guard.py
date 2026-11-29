@@ -4,7 +4,7 @@
 # `asent_pip_guard.pth` imports this module at every start of this environment's Python, so it does as little as
 # possible: it puts one finder on sys.meta_path that answers for a single name, pip's `pip._internal.cli.main`, and
 # imports nothing. Only when pip itself is started is that module's `main` wrapped: a pip command that can install
-# (a PIP_WATCHED word, or no PIP_HARMLESS one) is first checked by `asent guard check`, the same check as the Claude Code hook. VERIFIED: pip runs the
+# (a PIP_WATCHED word, or a subcommand that is not in PIP_HARMLESS) is first checked by `asent guard check`, the same check as the Claude Code hook. VERIFIED: pip runs the
 # hash-pinned install of exactly the verified files. Anything else, also asent missing or failing: pip exits 2 and
 # nothing is installed (fail closed). Every other pip command, and every Python that is not pip, is not affected.
 #
@@ -15,6 +15,8 @@ import sys
 PIP_WATCHED = ("install", "download", "wheel", "lock")
 PIP_HARMLESS = ("uninstall", "freeze", "inspect", "list", "show", "check", "config", "search", "cache", "index", "hash",
                 "completion", "debug", "help")
+PIP_FLAGS = ("-q", "-v", "--quiet", "--verbose", "--isolated", "--no-input", "--disable-pip-version-check", "--no-cache-dir", "--no-color",
+             "--no-python-version-warning", "--require-virtualenv", "--debug")  # known not to take the next word as their value
 # What a shim passes on without asking: how the command must start. Everything else is asked about, also what is new.
 TOOL_HARMLESS = {"uv": (("--version",), ("-V",), ("--help",), ("-h",), ("help",), ("cache",), ("python",), ("init",),
                         ("pip", "list"), ("pip", "show"), ("pip", "freeze"), ("pip", "check"), ("pip", "tree"), ("pip", "uninstall")),
@@ -57,11 +59,22 @@ class GuardedLoader:
         module.main = guarded(module.main)
 
 
+def passes(argv):
+    """True for a pip command that is known to install nothing; everything else is asked about."""
+    if any(word in PIP_WATCHED for word in argv):
+        return False
+    words = list(argv)
+    while words and words[0] in PIP_FLAGS:
+        words.pop(0)
+    if words and words[0] == "config" and "edit" in words:
+        return False  # it runs an editor command
+    return all(word.startswith("-") for word in words) or words[0] in PIP_HARMLESS
+
+
 def guarded(original):
     def main(args=None):
         argv = list(sys.argv[1:] if args is None else args)
-        harmless = any(word in PIP_HARMLESS for word in argv) or all(word.startswith("-") for word in argv)
-        if harmless and not any(word in PIP_WATCHED for word in argv):
+        if passes(argv):
             return original(argv)
         answer = ask("pip", argv)
         if answer["decision"] == "allow":

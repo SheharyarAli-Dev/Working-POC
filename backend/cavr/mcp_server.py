@@ -183,10 +183,12 @@ def _arguments(arguments) -> tuple[str, str]:
     name, version = arguments["name"], arguments["version"]
     if not isinstance(name, str) or not NAME.fullmatch(name):
         raise BadArguments(f"name is not a PyPI project name (no extras, options, URLs or paths): {str(name)[:100]!r}")
-    try:
-        usable = isinstance(version, str) and len(version) <= MAX_VERSION and version == version.strip() and bool(Version(version))
-    except InvalidVersion:
-        usable = False
+    usable = isinstance(version, str) and len(version) <= MAX_VERSION and version == version.strip()
+    if usable:
+        try:
+            Version(version)
+        except InvalidVersion:
+            usable = False
     if not usable:
         raise BadArguments(f"version is not one exact version such as 6.21.4: {str(version)[:100]!r}")
     return name, version

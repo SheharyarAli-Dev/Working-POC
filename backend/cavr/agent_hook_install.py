@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import copy
 import difflib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,11 @@ from backend.cavr.agent_hook import HOOK_TIMEOUT_SECONDS
 SCRIPT_RELATIVE = ".claude/hooks/asent-check.sh"
 SETTINGS_RELATIVE = ".claude/settings.json"
 TEMPLATE = Path(__file__).resolve().parent / "hook_assets" / "asent-check.sh"
-SCRIPT_MARKER = "# asent-check-version:"
+SCRIPT_MARKER = b"# asent-check-version:"
+# SHA-256 of the script in earlier releases: these, and no file a person changed, may be replaced.
+SHIPPED = frozenset({"f044a1736571673c761394bd280eff767d8cecc25a1aa49ba113fa00d89ddaa7",
+                     "024da8fbf19bdcaa6a7ce79636a227ee41f78764fbafe43d5174aa98a9f4a2a0",
+                     "25733d7f4cf8946a2f289ca21dc467891dd084f90f26a80b25ccd1c558b0bd50"})
 MATCHER = "Bash|Monitor"
 EVENT = "PreToolUse"
 HANDLER = {"type": "command", "command": 'sh "${CLAUDE_PROJECT_DIR}/' + SCRIPT_RELATIVE + '"',
@@ -87,14 +92,14 @@ def install(repository, dry_run: bool = False) -> dict:
         else:
             target["hooks"].append(dict(HANDLER))
         new["hooks"][EVENT] = kept
-    new_text = old_text if new == settings else json.dumps(new, indent=2, ensure_ascii=False) + "\n"
+    new_text = old_text if new == settings else json_text(new, SETTINGS_RELATIVE)
     script_change = _script_change(script_path, install=True)
     result = _result(root, settings_path, script_path, old_text, new_text, script_change)
     if not dry_run:
         if result["settings_changed"]:
             _write(settings_path, new_text, mode=0o644)
         if script_change == "write":
-            _write(script_path, script_text(), mode=0o755)
+            _write(script_path, script_text(), mode=0o755, keep_line_endings=False)
     return result
 
 
@@ -116,7 +121,7 @@ def uninstall(repository, dry_run: bool = False) -> dict:
             del hooks[EVENT]
             if not hooks:
                 del new["hooks"]
-    new_text = (json.dumps(new, indent=2, ensure_ascii=False) + "\n") if new != settings else old_text
+    new_text = json_text(new, SETTINGS_RELATIVE) if new != settings else old_text
     script_change = _script_change(script_path, install=False)
     result = _result(root, settings_path, script_path, old_text, new_text, script_change)
     if not dry_run:
@@ -155,7 +160,7 @@ def _read_settings(path: Path):
     try:
         text = path.read_text(encoding="utf-8")
         settings = json.loads(text) if text.strip() else {}
-    except ValueError as exc:  # JSONDecodeError, UnicodeDecodeError
+    except (ValueError, RecursionError) as exc:  # JSONDecodeError, UnicodeDecodeError; too deeply nested
         raise HookInstallError(f"{SETTINGS_RELATIVE} is not valid JSON ({exc}); fix it first, nothing was written") from None
     if not isinstance(settings, dict):
         raise HookInstallError(f"{SETTINGS_RELATIVE} is not a JSON object; nothing was written")
@@ -189,14 +194,22 @@ def _script_change(path: Path, install: bool) -> str:
         return "write" if install else "absent"
     if not path.is_file():
         raise HookInstallError(f"{SCRIPT_RELATIVE} exists and is not a regular file")
-    current = path.read_text(encoding="utf-8", errors="replace")
-    if current == wanted:
+    current = path.read_bytes()  # bytes: with CR line endings sh would read one comment and let everything through
+    if current == wanted.encode("utf-8"):
         return "unchanged" if install else "remove"
-    if SCRIPT_MARKER not in current:
-        if install:
-            raise HookInstallError(f"{SCRIPT_RELATIVE} exists and was not written by asent; move it away first")
+    if not install:
         return "kept-modified"
-    return "write" if install else "kept-modified"
+    if same_text(current, wanted, SHIPPED):
+        return "write"
+    if SCRIPT_MARKER in current:
+        raise HookInstallError(f"{SCRIPT_RELATIVE} was changed after asent wrote it; move it away first, it is not overwritten")
+    raise HookInstallError(f"{SCRIPT_RELATIVE} exists and was not written by asent; move it away first")
+
+
+def same_text(data: bytes, wanted: str, shipped) -> bool:
+    """`data` is `wanted`, or a version in `shipped` (SHA-256), apart from its line endings (git can change those)."""
+    plain = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return plain == wanted.encode("utf-8") or hashlib.sha256(plain).hexdigest() in shipped
 
 
 def _result(root, settings_path, script_path, old_text, new_text, script_change) -> dict:
@@ -206,12 +219,33 @@ def _result(root, settings_path, script_path, old_text, new_text, script_change)
             "settings_changed": old_text != new_text, "diff": diff, "script_change": script_change}
 
 
-def _write(path: Path, text: str, mode: int):
-    """Write atomically; an existing file keeps its own mode (the executable bits of `mode` are added)."""
+def json_text(value, relative: str) -> str:
+    """`value` as this module writes it; refused (before anything is written) when it cannot be written as UTF-8."""
+    try:
+        text = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
+        text.encode("utf-8")
+    except (ValueError, RecursionError) as exc:  # a lone surrogate (UnicodeEncodeError); too deeply nested
+        raise HookInstallError(f"{relative} holds a value that cannot be written back ({exc}); nothing was written") from None
+    return text
+
+
+def _write(path: Path, text: str, mode: int, keep_line_endings: bool = True):
+    """Write atomically; an existing file keeps its own mode (the executable bits of `mode` are added) and CRLF endings.
+
+    The temporary copy is private from its first byte: a settings file may hold secrets.
+    """
+    data = text.encode("utf-8")
     if path.exists():
         mode = (path.stat().st_mode & 0o777) | (mode & 0o111)
+        if keep_line_endings and b"\r\n" in path.read_bytes():
+            data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temporary.write_text(text, encoding="utf-8")
-    os.chmod(temporary, mode)
-    os.replace(temporary, path)
+    try:
+        with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+            handle.write(data)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise

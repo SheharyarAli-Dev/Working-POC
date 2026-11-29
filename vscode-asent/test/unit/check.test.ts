@@ -12,15 +12,16 @@ const row = (over: object = {}) => ({
   osv_ids: ["GHSA-1"], osv: "OSV: 1 advisories: GHSA-1", deep: null, repair: "repair: proposes pin pypdf==6.21.4 (re-check VERIFIED); not applied",
   ...over,
 });
-const report = (file: object, over: object = {}) => ({
-  schema: "asent.check.v1", mode: "working-tree", status: "REJECTED", exit_code: 1, reasons: [],
+const CODES: Record<string, number> = { VERIFIED: 0, REJECTED: 1, BLOCK: 1, UNRESOLVED: 2 };
+const report = (file: object, over: { status?: string; [key: string]: unknown } = {}) => ({
+  schema: "asent.check.v1", mode: "working-tree", status: "REJECTED", exit_code: CODES[over.status ?? "REJECTED"], reasons: [],
   files: [{ file: "requirements.txt", kind: "requirements", status: "REJECTED", rule: "R", reason: "why", rows: [], ...file }], ...over,
 });
 
 describe("which saved files are checked", () => {
   it("requirements*.txt, pyproject.toml and the lockfile", () => {
-    for (const name of ["requirements.txt", "dev-requirements.txt", "requirements-dev.txt", "svc/requirements.txt", "requirements/base.txt", "pyproject.toml",
-      "svc/pyproject.toml", "dependencies.lock.json"]) assert.strictEqual(isDependencyFile(name), true, name);
+    for (const name of ["requirements.txt", "dev-requirements.txt", "requirements-dev.txt", "svc/requirements.txt", "requirements/base.txt", "pyproject.toml", "requirements.in", "requirements/base.in", "pylock.toml",
+      "pylock.dev.toml", "dev-constraints.txt", "svc/pyproject.toml", "dependencies.lock.json"]) assert.strictEqual(isDependencyFile(name), true, name);
   });
   it("nothing else", () => {
     for (const name of ["app.py", "README.txt", "docs/requirements.md", "svc/dependencies.lock.json", "", "../requirements.txt",
@@ -45,16 +46,30 @@ describe("readCheck", () => {
   it("refuses anything that is not a check report", () => {
     for (const bad of [null, [], "x", {}, { schema: "asent.gate.v1" }, report({}, { schema: "asent.check.v2" }),
       report({}, { status: "ACCEPT" }), report({}, { files: "no" })]) {
-      assert.throws(() => readCheck(bad), CheckError, JSON.stringify(bad));
+      assert.throws(() => readCheck(bad, "requirements.txt"), CheckError, JSON.stringify(bad));
     }
   });
+  it("refuses a partial report: it would clear the problems of the file", () => {
+    const verified = { status: "VERIFIED" };
+    for (const bad of [report({}, { ...verified, files: [] }), report({ ...verified, file: "other.txt" }, verified), report({ ...verified, rows: undefined }, verified),
+      report({ ...verified, rows: {} }, verified), report({ ...verified, rows: ["x"] }, verified), report({ ...verified, rows: [{}] }, verified),
+      report({ ...verified, status: undefined }, verified), report(verified, { ...verified, exit_code: 1 }), report({}, { exit_code: 0 }),
+      { ...report(verified, verified), files: [...report(verified, verified).files, ...report(verified, verified).files] }]) {
+      assert.throws(() => readCheck(bad, "requirements.txt"), CheckError, JSON.stringify(bad));
+    }
+  });
+  it("accepts a folder below the repository's top, but not a name that only ends alike", () => {
+    const at = (file: string) => report({ file, status: "VERIFIED" }, { status: "VERIFIED" });
+    assert.deepStrictEqual(checkProblems(readCheck(at("svc/requirements/base.txt"), "requirements\\base.txt")), []);
+    assert.throws(() => readCheck(at("dev-requirements.txt"), "requirements.txt"), CheckError);
+  });
   it("shows asent's own error text", () => {
-    assert.throws(() => readCheck({ error: "asent: unknown command check" }), /unknown command check/);
+    assert.throws(() => readCheck({ error: "asent: unknown command check" }, "requirements.txt"), /unknown command check/);
   });
 });
 
 describe("checkProblems", () => {
-  const problems = (value: unknown) => checkProblems(readCheck(value));
+  const problems = (value: unknown, file = "requirements.txt") => checkProblems(readCheck(value, file));
   it("a rejected line: error on its line, with rule, reason, OSV ids and repair", () => {
     assert.deepStrictEqual(problems(report({ rows: [row()] })), [{
       line: 1, severity: "error",
@@ -75,7 +90,7 @@ describe("checkProblems", () => {
       [{ line: 0, severity: "warning", message: "CAVR UNRESOLVED PYPROJECT_NOT_VERIFIED: a dependency table changed" }]);
   });
   it("lockfile rows are about other files: first line, with their origin", () => {
-    const [p] = problems(report({ file: "dependencies.lock.json", kind: "lockfile", status: "BLOCK", rows: [row({ status: "BLOCK" })] }));
+    const [p] = problems(report({ file: "dependencies.lock.json", kind: "lockfile", status: "BLOCK", rows: [row({ status: "BLOCK" })] }), "dependencies.lock.json");
     assert.strictEqual(p.line, 0);
     assert.match(p.message, /requirements\.txt:2/);
   });

@@ -5,6 +5,7 @@ section) the answer of the real check, so that the guard installs exactly the ve
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -97,7 +98,8 @@ def pips(project):
 @pytest.mark.parametrize("arguments", [["install", "x==1"], ["--quiet", "install", "x==1"], ["install", "-r", "r.txt"],
                                        ["download", "x==1"], ["wheel", "x==1"], ["install", "--no-index", "x==1"],
                                        ["--resume-retries", "5", "install", "x==1"], ["--time", "60", "install", "x==1"],
-                                       ["brandnew", "x==1"]])
+                                       ["brandnew", "x==1"], ["brandnew", "check"], ["--new-option", "list", "brandnew"],
+                                       ["config", "edit", "--editor", "x"]])
 def test_without_asent_every_pip_blocks_an_install(guarded, which, arguments):
     before = installed(guarded.site)
     done = guarded.run(*pips(guarded)[which], *arguments)
@@ -105,7 +107,8 @@ def test_without_asent_every_pip_blocks_an_install(guarded, which, arguments):
     assert installed(guarded.site) == before
 
 
-@pytest.mark.parametrize("arguments", [["list"], ["--version"], ["freeze"], ["show", "pip"], ["check"]])
+@pytest.mark.parametrize("arguments", [["list"], ["--version"], ["freeze"], ["show", "pip"], ["check"],
+                                       ["--disable-pip-version-check", "list"], ["-q", "--no-color", "freeze"]])
 def test_without_asent_other_pip_commands_work(guarded, arguments):
     done = guarded.run(guarded.python, "-m", "pip", *arguments)
     assert (done.returncode, done.stderr) == (0, "")
@@ -308,11 +311,35 @@ def test_no_venv_is_reported_not_created(tmp_path):
     assert install(tmp_path) == {"venv": None, "files": {}} == uninstall(tmp_path)
 
 
-def test_a_modified_guard_is_kept_on_uninstall_and_replaced_on_install(guarded):
+def test_a_modified_guard_is_never_overwritten_or_removed(guarded):
     path = guarded.site / MODULE
     path.write_text(path.read_text() + "# edited\n")
     assert uninstall(guarded.root)["files"][str(path.relative_to(guarded.root))] == "kept"
+    with pytest.raises(GuardError, match="was changed"):
+        install(guarded.root)
+    assert path.read_text().endswith("# edited\n")
+
+
+def test_an_older_guard_is_replaced(guarded, monkeypatch):
+    path = guarded.site / MODULE
+    older = path.read_bytes() + b"# older release\n"
+    path.write_bytes(older)
+    monkeypatch.setattr(venv_guard, "SHIPPED", frozenset({hashlib.sha256(older).hexdigest()}))
     assert install(guarded.root)["files"][str(path.relative_to(guarded.root))] == "written"
+
+
+@pytest.mark.parametrize("name", [MODULE, "uv"])
+def test_line_endings_count_in_the_guard_and_the_shims(guarded, name):
+    path = guarded.site / name if name == MODULE else guarded.bin / name
+    good = path.read_bytes()
+    path.write_bytes(good.replace(b"\n", b"\r"))
+    assert install(guarded.root)["files"][str(path.relative_to(guarded.root))] == "written" and path.read_bytes() == good
+
+
+def test_the_option_python_is_not_carried_where_pip_refuses_it(world):
+    """pip takes --python only before the subcommand, so a rewritten `pip install --python` always failed."""
+    from backend.cavr.agent_hook import CARRIED_OPTIONS
+    assert "--python" not in CARRIED_OPTIONS
 
 
 def test_the_venv_s_python_is_never_run_to_install(project):
