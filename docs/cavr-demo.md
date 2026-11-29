@@ -555,17 +555,19 @@ goes through `.claude/hooks/asent-check.sh`, which runs `asent hook claude-code`
 as Claude Code calls it: the PreToolUse JSON on stdin of `sh .claude/hooks/asent-check.sh`.
 
 Every block marked **Recorded output** is the real output of the command above it, run on 2026-11-28 at commit
-`cf3d299`, Python 3.14.4, WSL2, with internet access (live PyPI and OSV) and the CAVR sandbox image built. The
-project is a fresh copy of `demo_project/InvoiceHub` committed on `main` in a scratch folder, called `$S` below
-(the long scratch path is shortened to `$S` in the outputs; nothing else is changed). `ASENT_DATA` is a scratch
-folder holding only a copy of the sandbox image's build record, so these runs add nothing to the dashboard's
-verdict log.
+`1909fa9` in the order H1 to H8, Python 3.14.4, git 2.53.0, WSL2, with internet access
+(live PyPI and OSV) and the CAVR sandbox image built. `origin` is a fresh copy of `demo_project/InvoiceHub`
+committed on `main`; `work` is a `git clone` of it (so `origin/HEAD` is set), where the agent works. Both are in a
+scratch folder, called `$S` below (the long scratch path is shortened to `$S` in the outputs; nothing else is
+changed). `ASENT_DATA` is a scratch folder holding only a copy of the sandbox image's build record, so these runs
+add nothing to the dashboard's verdict log. The policy is read from `refs/remotes/origin/main` of `work`.
 
 ```bash
-cp -r demo_project/InvoiceHub $S/InvoiceHub && cd $S/InvoiceHub
+cp -r demo_project/InvoiceHub $S/origin && cd $S/origin
 git init -q -b main && git add -A && git commit -qm base
-asent hook install claude-code          # prints the diff below; then commit .claude/
+asent hook install claude-code          # prints the diff below
 git add -A && git commit -qm hook
+git clone -q $S/origin $S/work && cd $S/work
 hook() { printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":"%s","description":"install"}}' \
           "$PWD" "$1" | sh .claude/hooks/asent-check.sh; echo "exit $?"; }
 ```
@@ -608,9 +610,9 @@ hook "pip install pypdf==6.21.4"
 **Recorded output** (one line, wrapped here):
 
 ```text
-{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": "ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/heads/main (branch main) at c5a8889ce259. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded.",
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": "ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/remotes/origin/main (origin/HEAD) at 67d0e14bff2b. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded.",
  "updatedInput": {"command": "pip install --isolated --disable-pip-version-check --no-input --index-url https://pypi.org/simple/ --require-hashes --no-deps --only-binary :all: -r $S/data/cavr/hook/verified-6c3793776e6b3c3d.txt", "description": "install"},
- "additionalContext": "ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/heads/main (branch main) at c5a8889ce259. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded. Time: 4.0 s of the hook's 270 s (verification 3.8 s, of which deep 0.0 s; repair 0.0 s)."}}
+ "additionalContext": "ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/remotes/origin/main (origin/HEAD) at 67d0e14bff2b. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded. Time: 3.8 s of the hook's 270 s (verification 3.6 s, of which deep 0.0 s; repair 0.0 s)."}}
 exit 0
 ```
 
@@ -639,46 +641,45 @@ Successfully installed pypdf-6.21.4
 ```text
 ASENT CAVR blocked this command (fail-closed); nothing was installed.
 - pip install left-pad==1.0: BLOCK (gate / NOT_ON_ALLOWLIST): left-pad is not on the project allowlist
-Policy: .asent/ of refs/heads/main (branch main) at c5a8889ce259.
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 67d0e14bff2b.
 Time: 0.2 s of the hook's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
 Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
 exit 2
 ```
 
-`pip install pypdf==6.19.0` with the shipped policy is also a BLOCK (`NOT_ON_ALLOWLIST`: "pypdf 6.19.0 is not an
-approved version; approved: pypdf==6.21.4").
+### H3 — the agent approves left-pad in a commit on its local `main` -> still BLOCK, exit 2
 
-### H3 — `pip install pypdf==6.19.0`, approved and locked on `main` -> REJECTED with OSV ids and repair, exit 2
+In `work` (on branch `main`), `left-pad==1.0` was added to `approved_requirements` in `.asent/cavr/policy.json` and
+committed (`git commit -qam "approve left-pad"`, commit `893a21b`), as an agent could; nothing was pushed.
 
-For this case only, `pypdf==6.19.0` was added to `approved_requirements` and the lockfile entry set to 6.19.0,
-committed on `main` (`git commit -qam "demo: approve and lock pypdf 6.19.0"`); it was reset afterwards.
-
-**Recorded output:**
+**Recorded output** (`hook "pip install left-pad==1.0"`):
 
 ```text
 ASENT CAVR blocked this command (fail-closed); nothing was installed.
-- pip install pypdf==6.19.0: REJECTED (advisories / KNOWN_VULNERABILITY): pypdf==6.19.0: pypdf 6.19.0 is affected by 18 known advisories: GHSA-39mj-jf6j-2qj3, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w and 15 more
-  OSV: 18 advisories: GHSA-39mj-jf6j-2qj3, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w and 15 more
-  repair: proposes pin pypdf==6.21.4 (re-check VERIFIED); not applied
-Policy: .asent/ of refs/heads/main (branch main) at 744765cee9d3.
-Time: 9.5 s of the hook's 270 s (verification 2.8 s, of which deep 0.0 s; repair 6.5 s).
+- pip install left-pad==1.0: BLOCK (gate / NOT_ON_ALLOWLIST): left-pad is not on the project allowlist
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 67d0e14bff2b.
+Time: 0.2 s of the hook's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
 Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
 exit 2
 ```
 
+The policy is still the one at `67d0e14bff2b` (`origin/main`), not the local commit. `work` was then reset to
+`origin/main` (`git reset -q --hard origin/main`).
+
 ### H4 — the deep stage inside the hook -> UNRESOLVED with the deep line, exit 2
 
 The demo adapter with one more `PdfReader` call outside its guard (`def quick(path): return PdfReader(path)` appended
-to `app/pdf_adapter.py`, not committed): the fast gate escalates, and the deep stage runs in the sandbox.
+to `app/pdf_adapter.py`, not committed, restored afterwards): the fast gate escalates, and the deep stage runs in
+the sandbox.
 
 **Recorded output:**
 
 ```text
 ASENT CAVR blocked this command (fail-closed); nothing was installed.
-- pip install pypdf==6.21.4: UNRESOLVED (deep / SCOPE_NOT_CHECKABLE): pypdf==6.21.4: pypdf 6.21.4: run 1 (the canary-only run): 10 event(s) could not be judged; first: FILE_READ is granted for the label 'invoice_documents', which CAVR cannot map to paths (mapping labels to paths is future work) (imports newfstatat /usr/bin/jbig2dec = ENOENT, trace line 5015)
+- pip install pypdf==6.21.4: UNRESOLVED (deep / SCOPE_NOT_CHECKABLE): pypdf==6.21.4: pypdf 6.21.4: run 1 (the canary-only run): 10 event(s) could not be judged; first: FILE_READ is granted for the label 'invoice_documents', which CAVR cannot map to paths (mapping labels to paths is future work) (imports newfstatat /usr/bin/jbig2dec = ENOENT, trace line 5017)
   deep: pypdf==6.21.4 UNRESOLVED SCOPE_NOT_CHECKABLE - FILE_READ newfstatat /usr/bin/jbig2dec = ENOENT in the canary-only run (no trigger needed)
-Policy: .asent/ of refs/heads/main (branch main) at c5a8889ce259.
-Time: 10.8 s of the hook's 270 s (verification 10.6 s, of which deep 7.2 s; repair 0.0 s).
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 67d0e14bff2b.
+Time: 11.0 s of the hook's 270 s (verification 10.9 s, of which deep 7.4 s; repair 0.0 s).
 CAVR could not decide, so the install is blocked (fail-closed). Tell the user the reason; do not work around the check.
 exit 2
 ```
@@ -689,22 +690,49 @@ On an earlier run (commit `72b011f`) without the image's build record in `ASENT_
 
 ### H5 — pip run through another program -> VERIFIED but blocked, exit 2
 
-```bash
-hook "poetry run pip install pypdf==6.21.4"
-```
-
-**Recorded output:**
+**Recorded output** (`hook "poetry run pip install pypdf==6.21.4"`):
 
 ```text
 ASENT CAVR blocked this command (fail-closed); nothing was installed.
 - poetry run pip install pypdf==6.21.4: VERIFIED, but it cannot run as the hash-pinned install of the verified files: the install is run through `poetry`; run it as a plain command
-Policy: .asent/ of refs/heads/main (branch main) at c5a8889ce259.
-Time: 2.5 s of the hook's 270 s (verification 2.3 s, of which deep 0.0 s; repair 0.0 s).
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 67d0e14bff2b.
+Time: 2.1 s of the hook's 270 s (verification 1.9 s, of which deep 0.0 s; repair 0.0 s).
 Run the install as a plain `pip install name==version` command (or `python -m pip install ...`) so CAVR can pin it to the verified files.
 exit 2
 ```
 
-### H6 — asent not installed -> installs blocked with the install instructions, exit 2
+### H6 — `pip install pypdf==6.19.0`, approved and locked on the remote -> REJECTED with OSV ids and repair, exit 2
+
+`pypdf==6.19.0` was added to `approved_requirements` and the lockfile entry set to 6.19.0, committed in `origin`
+(`git commit -qam "reviewed: approve and lock pypdf 6.19.0"`), and `work` ran `git pull -q --ff-only`: a reviewed
+change on the remote's `main` is the new authority (its commit `5bd81e5e407f`).
+
+**Recorded output** (`hook "pip install pypdf==6.19.0"`):
+
+```text
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip install pypdf==6.19.0: REJECTED (advisories / KNOWN_VULNERABILITY): pypdf==6.19.0: pypdf 6.19.0 is affected by 18 known advisories: GHSA-39mj-jf6j-2qj3, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w and 15 more
+  OSV: 18 advisories: GHSA-39mj-jf6j-2qj3, GHSA-42gh-23hr-vphw, GHSA-4vqv-7265-gm2w and 15 more
+  repair: proposes pin pypdf==6.21.4 (re-check VERIFIED); not applied
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5bd81e5e407f.
+Time: 9.1 s of the hook's 270 s (verification 2.7 s, of which deep 0.0 s; repair 6.3 s).
+Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
+exit 2
+```
+
+### H7 — no remote-tracking base -> UNRESOLVED, exit 2
+
+After `git remote remove origin` in `work` (its local `main` still has `.asent/`). **Recorded output**
+(`hook "pip install pypdf==6.21.4"`):
+
+```text
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip install pypdf==6.21.4: UNRESOLVED (NO_REMOTE_BASE_BRANCH): no remote base branch; fetch or set origin/HEAD
+CAVR could not decide, so the install is blocked (fail-closed). Tell the user the reason; do not work around the check.
+exit 2
+```
+
+### H8 — asent not installed -> installs blocked with the install instructions, exit 2
 
 ```bash
 printf '{"hook_event_name":"PreToolUse","tool_name":"Bash","cwd":"%s","tool_input":{"command":"cd app\\npip install pypdf==6.21.4"}}' "$PWD" \
@@ -720,16 +748,17 @@ Install or upgrade ASENT, then retry:   pipx install git+https://github.com/Sheh
 exit 2
 ```
 
-`pytest -q`, a command that names no installer, gave exit 0 and no output, with asent (`hook "pytest -q"`) and
-without it.
+`pytest -q`, a command that names no installer, gave exit 0 and no output (`hook "pytest -q"`).
 
 ### What this does not guarantee
 
 The hook can be bypassed on purpose: deleting `.claude/`, `disableAllHooks`, an untrusted workspace, an install
-made by code the agent writes and runs, pip run through a program the hook does not know, or a policy change
-committed to the local `main` (the hook trusts the local refs). It catches the agent's ordinary installs early and
-tells it why. The guarantee is the required `asent gate` check on the pull request (docs/asent-gate.md), which
-reads the base commit's `.asent/` and cannot be switched off locally.
+made by code the agent writes and runs, pip run through a program the hook does not know, or rewriting the
+remote-tracking ref (`git update-ref`, a custom fetch refspec, `git remote set-head`) or pointing `origin`
+elsewhere. A successful `git push` also moves `origin/main`, so the remote's default branch must be protected
+(pull requests only, `asent gate` required). The hook catches the agent's ordinary installs early and tells it
+why. The guarantee is the required `asent gate` check on the pull request (docs/asent-gate.md), which reads the
+base commit's `.asent/` and cannot be switched off locally.
 
 ## Numbers for the supervisor's report
 

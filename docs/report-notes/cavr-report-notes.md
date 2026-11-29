@@ -6923,7 +6923,7 @@ advisories 127, repair 31 and eval 83 passed; with pipeline, 333 passed. `cavr_e
   `asent init` installs the hook unless `--no-agent-hook`.
 - `vscode-asent/src/report.ts` (owner-approved): `deepLine` (a port of `cavr_deep`, with Python `str()` /
   truthiness), plus reason and "deep: not run" lines per package.
-- Docs: README "Using ASENT with an AI coding agent", `docs/cavr-demo.md` H1–H6 (recorded live at `cf3d299`).
+- Docs: README "Using ASENT with an AI coding agent", `docs/cavr-demo.md` H1–H6 (recorded live at `cf3d299`; re-recorded as H1–H8 in Step H-2).
 
 ### Design decisions
 
@@ -7019,8 +7019,9 @@ fixes (`cf3d299`): 2643 passed. The hook check on a non-install command took 0.2
   - MAJOR 3: a shell reading a pipe. Fix: blocked when an installer is named.
   - MAJOR 4: a real block was recognised only on the first stderr line. Fix: anywhere.
   - MINOR 1 (redacted values), 2 (file count), 4 (`cd || exit`), 5 (non-ASCII), 8 (`..`), 9 (`deep_row`), 10
-    (README numbers), 11 (this line), 12 (commit contents): fixed. MINOR 3, 6, 7: in Known limitations.
-- Review (cavr-reviewer): 1 pass, FIX FIRST (3 BLOCKER / 4 MAJOR / 12 MINOR); all BLOCKER and MAJOR fixed after the pass, not re-reviewed; 3 open MINOR (3, 6, 7, documented).
+    (README numbers), 11 (this line), 12 (commit contents): fixed. MINOR 3, 6: in Known limitations. MINOR 7
+    (local `main` as the base): fixed in Step H-2.
+- Review (cavr-reviewer): 1 pass, FIX FIRST (3 BLOCKER / 4 MAJOR / 12 MINOR); all BLOCKER and MAJOR fixed after the pass, not re-reviewed; 2 open MINOR (3, 6, documented).
 
 ### Known limitations / deferred
 
@@ -7032,8 +7033,6 @@ fixes (`cf3d299`): 2643 passed. The hook check on a non-install command took 0.2
   the hashes (fail closed), not install other files.
 - Monitor commands reach the hook from Claude Code v2.1.314; other tools with a command (for example PowerShell)
   are blocked even when VERIFIED.
-- The hook trusts the local refs: without origin/HEAD the base is the local `main` / `master`, which an agent can
-  commit to (review MINOR 7). The PR gate reads the PR's base commit.
 - At the 270 s deadline the process exits; a sandbox container still running is left to its own limits (review
   MINOR 3).
 - Without asent, the fallback greps the whole hook input, so a path such as `/home/u/pip/` in `cwd` blocks every
@@ -7052,9 +7051,9 @@ fixes (`cf3d299`): 2643 passed. The hook check on a non-install command took 0.2
 
 ### Supervisor Q&A prep
 
-1. **Can the agent edit `.asent/` to allow its own package?** No. The hook reads `.asent/` from the base branch's
-   commit (`read_base_policy`), and an uncommitted or feature-branch edit is not the authority
-   (`test_the_policy_comes_from_the_base_branch_not_the_working_tree`).
+1. **Can the agent edit `.asent/` to allow its own package?** No. The hook reads `.asent/` from the
+   remote-tracking base branch (`read_base_policy`, Step H-2); an uncommitted, feature-branch or local-`main` edit is
+   not the authority (`test_an_agent_commit_on_local_main_approving_a_package_is_still_blocked`).
 2. **After VERIFIED, could pip still install something else?** No. The command is replaced by
    `pip install --isolated --index-url https://pypi.org/simple/ --require-hashes --no-deps --only-binary :all:
    -r <file>`, with one `name==version --hash=sha256:...` line per verified file. A different file fails the hash,
@@ -7065,3 +7064,113 @@ fixes (`cf3d299`): 2643 passed. The hook check on a non-install command took 0.2
 4. **Which ordinary agent commands still install without CAVR seeing them?** Code the agent writes and runs, a
    script piped to a shell that names no installer, programs not in `RUNNERS`, and `ssh`. Each is listed in Known
    limitations; the PR gate still checks the requirements files.
+
+## Step H-2 — The hook's base policy comes only from the remote-tracking branch (2026-11-28)
+
+### Ch 6 Implementation
+
+- `backend/cavr/base_policy.py::remote_base(top) -> (ref, how, sha)`: the branch `refs/remotes/origin/HEAD`
+  points at (under `refs/remotes/origin/`), else `refs/remotes/origin/main`, else `refs/remotes/origin/master`, else
+  `(None, None, None)`. `_exact_commit` matches the ref exactly (`git show-ref --verify --hash`, no name guessing),
+  refuses a ref that is itself a symref, and checks the object is a commit. The SHA, not the name, is exported,
+  under `GIT_NO_REPLACE_OBJECTS=1` (`_no_replace_objects`; `export_commit` copies `os.environ`).
+  `read_base_policy` uses `remote_base` instead of `gate.defaults.default_base` (which also falls back to local
+  `main` / `master`); no remote base is UNRESOLVED
+  `NO_REMOTE_BASE_BRANCH` with `NO_REMOTE_BASE` = "no remote base branch; fetch or set origin/HEAD". `_git`
+  runs git without hooks, system or global config, as `gate.defaults._git` does.
+- `backend/gate/defaults.py` and `asent gate` are unchanged: the gate is given explicit commits.
+- Tests: `published(tmp_path)` builds an origin repository and a clone (the agent's working copy).
+- Docs: README rows for the remote base, "no remote base branch" and branch protection; `docs/cavr-demo.md`
+  re-recorded at `1909fa9` with an origin and a clone (H1–H8, new H3 and H7).
+
+### Design decisions
+
+- **Remote-tracking, not local.** An agent can `git commit` on the local `main`; `refs/remotes/origin/main` moves
+  only on a fetch from, or a successful push to, the remote. So the authority holds when the remote's default
+  branch is protected (pull requests only, `asent gate` required); the README says so. Alternative: keep local
+  `main` as a fallback (the first review's MINOR 7).
+- **Exact ref matching (review).** `git rev-parse refs/remotes/origin/main` falls back to `refs/tags/...` and
+  `refs/heads/...` of the same name when the remote ref is missing (checked: a tag `refs/remotes/origin/main` in a
+  repository without a remote resolves). `show-ref --verify` does not guess.
+- **origin/main, then origin/master, when origin/HEAD is not set.** A repository set up with `git remote add` and
+  `git push -u` has `origin/main` but no `origin/HEAD`; both are remote-tracking refs. Alternative: require
+  `origin/HEAD` and block otherwise (stricter, but it blocks a common setup).
+- **Only `origin`.** Another remote (`upstream`) is not read; the README names `origin` as the base.
+- **Not stopped:** a push to an unprotected default branch; rewriting the remote-tracking ref (`git update-ref`,
+  `git fetch . main:refs/remotes/origin/main`, a custom fetch refspec), `git remote set-head origin <a pushed
+  branch>`, or pointing `origin` elsewhere. Deliberate bypasses, listed with deleting the hook; the PR gate with
+  branch protection is the guarantee. Stopped: a same-named tag or branch, a symref to a local branch, `git replace`.
+- **Runner subcommand anywhere (review).** `docker compose exec`, `hatch -e test run`, `pipenv --python 3.11 run`
+  have options or words before `run` / `exec`. A runner line that names an installer the search cannot place
+  blocks; a `STOP_PROGRAMS` word (`echo`, `git`, ...) ends the search, so `poetry run echo pip install` passes.
+
+### Requirements covered
+
+- FR-2 (requirement gate) with an authority the agent cannot change by committing. Check:
+  `test_an_agent_commit_on_local_main_approving_a_package_is_still_blocked`.
+- NFR fail closed: no remote base blocks. Check: `test_without_a_remote_base_branch_the_install_is_blocked`.
+
+### Ch 7 Test cases
+
+| Test ID | Purpose | Input | Expected | Result |
+|---|---|---|---|---|
+| `test_an_agent_commit_on_local_main_approving_a_package_is_still_blocked` | the change itself | clone on `main`, agent commit approving left-pad, `pip install left-pad==1.0` | exit 2, BLOCK NOT_ON_ALLOWLIST, policy at origin's commit, 0 downloads | pass |
+| `test_an_agent_commit_on_local_main_is_not_the_authority` | reader | same commit | OK, left-pad not approved, base SHA is not the local commit | pass |
+| `test_without_a_remote_base_branch_the_install_is_blocked` | no remote | local `main` approving left-pad, no origin | UNRESOLVED NO_REMOTE_BASE_BRANCH "no remote base branch; fetch or set origin/HEAD", nothing fetched | pass |
+| `test_without_a_remote_tracking_base_it_is_unresolved_whatever_the_local_branches_say` (3) | edge | local only / remote `upstream` only / local main and master | UNRESOLVED, the exact message | pass |
+| `test_a_fetched_change_on_the_remote_becomes_the_authority` | reviewed change | commit on origin; before and after `git fetch` | not approved, then approved | pass |
+| `test_origin_main_without_origin_head` | push setup | `remote add` + fetch, `origin/HEAD` deleted | OK, how "origin/main (origin/HEAD not usable)" | pass |
+| `test_origin_head_pointing_at_a_missing_branch_falls_back_to_origin_main` | edge | origin/HEAD -> origin/gone | OK, origin/main | pass |
+| `test_a_local_tag_or_branch_named_like_the_remote_base_is_never_the_base` (4) | review BLOCKER 1 | no remote; tag / branch `refs/remotes/origin/main`, tag `.../master`, branch `origin/main` | UNRESOLVED NO_REMOTE_BASE_BRANCH | pass |
+| `test_origin_head_pointing_at_a_local_branch_is_not_used` | review BLOCKER 1 | origin/HEAD -> refs/heads/main with an agent commit | origin/main's commit, "origin/HEAD not usable" | pass |
+| `test_a_remote_tracking_ref_that_is_a_symref_to_a_local_branch_is_not_used` | review MINOR 1 | origin/main a symref to refs/heads/main | UNRESOLVED | pass |
+| `test_a_replace_object_cannot_swap_the_base_commit` | review MINOR 1 | `git replace <origin commit> <agent commit>` | origin's policy | pass |
+| `test_ok_reads_the_remote_tracking_base_policy`, `test_feature_branch_and_working_tree_edits_are_not_the_authority`, `test_anything_but_a_usable_base_policy_is_unresolved` (4), `test_a_symlink_inside_the_exported_paths_is_refused` | updated to clones | | as before | pass |
+| `test_the_policy_comes_from_the_remote_base_not_the_working_tree`, `test_verified_with_the_real_base_policy`, `test_a_starter_base_config_blocks`, `test_the_committed_script_runs_asent_and_blocks_from_the_base_policy` | updated to clones | | as before, policy line `refs/remotes/origin/main (origin/HEAD)` | pass |
+| `test_pip_run_through_another_program_is_found_and_not_rewritable` (+7), `test_a_command_string_given_to_su_or_script_is_read` (+2) | review BLOCKER 2, 3 | `docker compose exec`, `docker --context ci exec`, `hatch -e test run`, `pipenv --python 3.11 run`, `pdm -p app run`, `runuser -u app --`, `script -q /dev/null`, `su --session-command=`, `flock ... -c` | found, not rewritable | pass |
+| `test_runners_without_an_install_pass` (+4), `test_a_runner_that_names_an_installer_it_cannot_place_blocks` (3) | false positives / computed program | `poetry run echo pip install`, `docker run img git commit -m pip`, `docker run --name pip img ls`, `docker compose up -d`; `poetry run $PIP install`, `docker compose logs pip-sync` | `[]`; blocked | pass |
+| `test_without_asent_..._are_blocked[python -mpip install x]` | review MINOR 5 | asent missing | blocked | pass |
+
+Runs (CAVR + CLI tests): the base-policy change before the review, 2650 passed; with the review fixes (the tree
+committed as `1909fa9`), 2675 passed, 96 skipped.
+
+### Defects found and fixed
+
+- While writing the tests: git 2.53 sets `origin/HEAD` on `git fetch`, so the "no origin/HEAD" test deletes it
+  (`git remote set-head origin -d`) before reading.
+- Review (on `cf3d299` and this change):
+  - BLOCKER 1: a tag or local branch named `refs/remotes/origin/main` became the base. Fix: exact refs, no symrefs,
+    export by SHA.
+  - BLOCKER 2: the runner's subcommand was the first word only. Fix: anywhere, and blocking when unplaceable.
+  - BLOCKER 3: `runuser -u app -- pip`, `flock -c`, `su --session-command`, BSD `script` were missed. Fixed.
+  - BLOCKER 4: "moves only on a fetch" was wrong (a push moves it too). Corrected, and branch protection stated.
+  - MINOR 1 (symref and replace stopped, the rest listed), 2 ("not usable"), 3 (`|| return` no longer keeps the
+    directory), 4 (STOP_PROGRAMS), 5 (`-mpip` in the fallback), 6 (demo order), 7 (this section), 8 (rule name in a
+    stub), 9 (commit contents): fixed.
+- Review (cavr-reviewer): 1 pass, FIX FIRST (4 BLOCKER / 0 MAJOR / 9 MINOR); all fixed after the pass, not re-reviewed; 0 open MINOR.
+
+### Known limitations / deferred
+
+- A push to an unprotected default branch changes the authority; protect it (README).
+- A rewritten remote-tracking ref, `git remote set-head` to a pushed branch, a custom fetch refspec or a repointed
+  `origin` is not detected (deliberate bypasses; the PR gate with branch protection is the guarantee).
+- `_no_replace_objects` sets `GIT_NO_REPLACE_OBJECTS` in the process environment while exporting; a caller that
+  runs git in parallel threads during that time sees it too (harmless: it only disables replace objects).
+- The policy is only as new as the last fetch: a reviewed policy change on the remote applies after `git fetch`.
+
+### Tool disclosure (Ch 8.7)
+
+- **Generated by Claude Code:** the change, the tests, the re-recorded demo and these notes. **Decided by Maryam:**
+  remote-tracking only, the message text, the required test. **Verified by:** the tests above and the live runs in
+  `docs/cavr-demo.md` (H3, H7).
+
+### Supervisor Q&A prep
+
+1. **Can't the agent just push its policy change?** Only if the remote's `main` is unprotected: a successful push
+   moves `origin/main`. With branch protection (pull requests only, `asent gate` required) the push is refused, and
+   the hook keeps reading the reviewed policy. The README states this requirement.
+2. **Could a local tag stand in for `origin/main`?** No. `git rev-parse` would guess `refs/tags/refs/remotes/...`, so
+   the base is resolved with `git show-ref --verify` (exact) and a symref is refused
+   (`test_a_local_tag_or_branch_named_like_the_remote_base_is_never_the_base`).
+3. **Why accept origin/main when origin/HEAD is not set?** It is still a remote-tracking ref, which a commit cannot
+   move; requiring origin/HEAD would block every repository set up with `git push -u`.

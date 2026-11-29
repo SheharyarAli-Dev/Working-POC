@@ -253,32 +253,37 @@ What the agent sees, for every Bash (or Monitor) command it runs:
 | The command | What happens |
 | :--- | :--- |
 | no package install (`pytest`, `git status`, `pip list`, ...) | passes untouched (the check took 0.21–0.28 s per command on the development machine) |
-| `pip install X==Y`, `python -m pip install ...`, `-r requirements.txt`, also inside `&&` chains | CAVR's `verify_request` on exactly what would be installed, with the policy of the **base branch's** `.asent/` (never the working tree's) |
+| `pip install X==Y`, `python -m pip install ...`, `-r requirements.txt`, also inside `&&` chains | CAVR's `verify_request` on exactly what would be installed, with the `.asent/` policy of the **remote-tracking base branch** (origin/HEAD's branch, else `origin/main`, else `origin/master`): never the working tree's and never a local branch, so a commit the agent makes on its local `main` changes nothing (a push to the remote's `main` would: protect that branch, see below) |
 | VERIFIED | the install is rewritten to the hash-pinned install of exactly the verified files (`--require-hashes --no-deps --only-binary :all: -r <file>`), and Claude Code asks the user to approve the rewritten command. pip cannot resolve or download anything CAVR did not check |
 | REJECTED, BLOCK | blocked (exit 2); the agent gets the rule, the reason, the OSV ids, the deep line with its cause and the repair proposal if there is one |
 | UNRESOLVED, an internal error, no answer within 270 s | blocked, with the reason (fail-closed) |
 | uv pip, pipx, poetry add; `bash -c '...'`, `su -c`, `$(...)`, loops; pip run through another program (`poetry run`, `conda run`, `docker exec`, `flock`, ...) | verified when possible, but blocked even when VERIFIED: their text cannot be rewritten to the pinned form |
 | `uv add`, `uv sync`, `uv run`, `poetry install`, conda, pipenv, pdm, `pip download` / `wheel` / `lock` | blocked |
 | `--index-url`, `PIP_INDEX_URL=...`, computed arguments or subcommands (`pip install $PKG`, `pip $SUB`), a shell reading a pipe (`echo 'pip install x' \| sh`) | blocked |
+| no remote-tracking base branch (no `origin`, nothing fetched) | installs are blocked: UNRESOLVED "no remote base branch; fetch or set origin/HEAD" |
 | asent not installed, or failing to start | commands that name a package installer are blocked with the install instructions; other commands pass |
 
 The deep stage runs inside the hook when Docker and the CAVR sandbox image are there (at most 150 s of
-sandbox time per command), and the message reports the time used. Installs stay blocked until `.asent/` is reviewed (the
-starter flag removed) and on the base branch, as for `asent gate`.
+sandbox time per command), and the message reports the time used. Installs stay blocked until `.asent/` is reviewed
+(the starter flag removed), on the remote's default branch, and fetched.
 
 Needs Claude Code v2.1.295 or later for `onFailure: "block"` (a hook that cannot start or times out then blocks
-too); on older versions the hook's own 270 s deadline still blocks. Monitor commands reach the hook from v2.1.314. Claude Code runs project hooks only after the
-workspace trust dialog has been accepted.
+too); on older versions the hook's own 270 s deadline still blocks. Monitor commands reach the hook from v2.1.314.
+Interactive Claude Code sessions run project hooks only after the workspace trust dialog has been accepted.
 
 **These local checks can be bypassed on purpose.** A developer or an agent can delete `.claude/`, set
 `disableAllHooks`, work in an untrusted folder, install from code it writes and runs (`python -c`, a script, a
 script piped to a shell), run pip through a program the hook does not know (or on another host with `ssh`), or
-commit a policy change to the local `main` (the hook trusts the local refs: origin/HEAD, else main or master).
+rewrite the remote-tracking ref itself (`git update-ref`, `git fetch . main:refs/remotes/origin/main`, a custom
+fetch refspec, `git remote set-head origin <a pushed branch>`) or point `origin` elsewhere. A remote-tracking ref
+also moves on a successful `git push`, so the default branch must be protected: changes only through pull
+requests, with the `asent gate` check required. (A tag or local branch named like `refs/remotes/origin/main`, a
+symref to a local branch, and `git replace` objects are not used.)
 The hook stops the common, honest mistakes early and tells the agent why; **the guarantee is the required
 `asent gate` check on every pull request**: the template `docs/gate/asent-pr.yml` (calling
 `.github/workflows/asent-gate.yml`, see [docs/asent-gate.md](docs/asent-gate.md)), made a required status check in
-branch protection. It runs on the pull request's commits with the base commit's `.asent/`, and no local setting
-can switch it off.
+branch protection on the default branch (pull requests only, this check required). It runs on the pull
+request's commits with the base commit's `.asent/`, and no local setting can switch it off.
 
 A recorded run of every case: [docs/cavr-demo.md](docs/cavr-demo.md), "Using ASENT with an AI coding agent".
 
