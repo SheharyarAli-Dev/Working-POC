@@ -244,7 +244,7 @@ write `.claude/hooks/asent-check.sh`. Commit `.asent/` and `.claude/`:
 
 ```bash
 asent init                      # or, with .asent/ already there: asent hook install claude-code
-git add .asent .claude && git commit -m "ASENT config and Claude Code hook"
+git add .asent .claude .githooks .mcp.json && git commit -m "ASENT config and local checks"
 asent hook uninstall            # removes only the ASENT handler and the unmodified script
 ```
 
@@ -254,11 +254,11 @@ What the agent sees, for every Bash (or Monitor) command it runs:
 | :--- | :--- |
 | no package install (`pytest`, `git status`, `pip list`, ...) | passes untouched (the check took 0.21–0.28 s per command on the development machine) |
 | `pip install X==Y`, `python -m pip install ...`, `-r requirements.txt`, also inside `&&` chains | CAVR's `verify_request` on exactly what would be installed, with the `.asent/` policy of the **remote-tracking base branch** (origin/HEAD's branch, else `origin/main`, else `origin/master`): never the working tree's and never a local branch, so a commit the agent makes on its local `main` changes nothing (a push to the remote's `main` would: protect that branch, see below) |
-| VERIFIED | the install is rewritten to the hash-pinned install of exactly the verified files (`--require-hashes --no-deps --only-binary :all: -r <file>`), and Claude Code asks the user to approve the rewritten command. pip cannot resolve or download anything CAVR did not check |
+| VERIFIED | the install is rewritten to the hash-pinned install of exactly the verified files (`--require-hashes --no-deps --only-binary :all: -r <file>`, without any pip configuration file), and Claude Code asks the user to approve the rewritten command. pip cannot resolve or download anything CAVR did not check |
 | REJECTED, BLOCK | blocked (exit 2); the agent gets the rule, the reason, the OSV ids, the deep line with its cause and the repair proposal if there is one |
 | UNRESOLVED, an internal error, no answer within 270 s | blocked, with the reason (fail-closed) |
 | uv pip, pipx, poetry add; `bash -c '...'`, `su -c`, `$(...)`, loops; pip run through another program (`poetry run`, `conda run`, `docker exec`, `flock`, ...) | verified when possible, but blocked even when VERIFIED: their text cannot be rewritten to the pinned form |
-| `uv add`, `uv sync`, `uv run`, `poetry install`, conda, pipenv, pdm, `pip download` / `wheel` / `lock` | blocked |
+| any other uv, poetry, pipx, conda, pipenv, pdm, rye or pip subcommand that is not known to install nothing (`uv add`, `uv remove`, `uv run`, `poetry install`, `pip download`, ...), and a pip install after an option asent does not know | blocked |
 | `--index-url`, `PIP_INDEX_URL=...`, computed arguments or subcommands (`pip install $PKG`, `pip $SUB`), a shell reading a pipe (`echo 'pip install x' \| sh`) | blocked |
 | no remote-tracking base branch (no `origin`, nothing fetched) | installs are blocked: UNRESOLVED "no remote base branch; fetch or set origin/HEAD" |
 | asent not installed, or failing to start | commands that name a package installer are blocked with the install instructions; other commands pass |
@@ -269,7 +269,9 @@ sandbox time per command), and the message reports the time used. Installs stay 
 
 Needs Claude Code v2.1.295 or later for `onFailure: "block"` (a hook that cannot start or times out then blocks
 too); on older versions the hook's own 270 s deadline still blocks. Monitor commands reach the hook from v2.1.314.
-Interactive Claude Code sessions run project hooks only after the workspace trust dialog has been accepted.
+Interactive Claude Code sessions run project hooks only after the workspace trust dialog has been accepted. In a headless
+session (`claude -p`) nobody can approve the rewritten command, so a VERIFIED install is denied with the reason
+(observed with 2.1.332).
 
 **These local checks can be bypassed on purpose.** A developer or an agent can delete `.claude/`, set
 `disableAllHooks`, work in an untrusted folder, install from code it writes and runs (`python -c`, a script, a
@@ -285,7 +287,44 @@ The hook stops the common, honest mistakes early and tells the agent why; **the 
 branch protection on the default branch (pull requests only, this check required). It runs on the pull
 request's commits with the base commit's `.asent/`, and no local setting can switch it off.
 
-A recorded run of every case: [docs/cavr-demo.md](docs/cavr-demo.md), "Using ASENT with an AI coding agent".
+### The same check without a particular tool
+
+The Claude Code hook is one capture point. The others give the same verdict with the same policy (the remote-tracking
+base branch's `.asent/`), and `asent init` sets them all up; each has its own command and an opt-out.
+
+| Capture point | Set up by | What it does |
+| :--- | :--- | :--- |
+| `asent check [FILE...] [--staged] [--json]` | nothing | verifies changed dependency files: the added or changed lines of `*requirements*.txt` and of the configured requirements files (remote base → working tree; `--staged`: HEAD → index), every configured requirements line when `dependencies.lock.json` changes. In `pyproject.toml` a change outside what is known to name no dependency, and `poetry.lock`, `uv.lock`, `Pipfile`, `setup.py`, ... are UNRESOLVED (CAVR does not verify them), and so is a file that does not exist. Exit 0 VERIFIED (or nothing changed), 1 REJECTED / BLOCK, 2 UNRESOLVED |
+| VS Code extension | installing it; trusted folders only | on save of a dependency file runs `asent check` in the background (1.5 s after the last save; a newer save stops the older run) and shows the result in Problems. REJECTED / BLOCK are errors; UNRESOLVED and a check that could not run are warnings |
+| venv guard | `asent init` (`--no-venv-guard`), `asent guard install` / `uninstall` | `pip`, `pip3` and `python -m pip` of the project's `.venv` / `venv`, activated or not, ask CAVR before every command that is not known to install nothing. VERIFIED runs the hash-pinned install of exactly the verified files; anything else, also asent missing, is blocked. Other pip commands and every other Python start are unaffected (measured: about 1 ms per start). Shims check `uv` and `poetry` while the venv is activated (unless the venv has its own); their installs are always blocked, as in the hook. Not guarded: `uvx`, `pipenv`, `pdm`, `python -m uv`, `setup.py`, a second venv in the project |
+| git pre-commit | `asent init` (`--no-git-hooks`), `asent git-hooks install` / `uninstall` | committed `.githooks/pre-commit` and `pre-merge-commit` run `asent check --staged` and block the commit or merge on anything but VERIFIED; without asent, when a dependency file is staged |
+| MCP server | `asent init` (`--no-mcp`), `asent mcp install` / `uninstall` | `asent mcp` has one tool, `check_package(name, version)`, which returns the verdict, the reason, the OSV ids and the repair. It informs an agent and installs nothing. `.mcp.json` and `enabledMcpjsonServers` connect Claude Code; in a folder you have not trusted yet Claude Code asks first |
+
+Commit what `asent init` writes: `git add .asent .claude .githooks .mcp.json`. The venv guard is per machine, because a
+venv is not committed: run `asent guard install` after creating one. `core.hooksPath` is per clone: `asent git-hooks
+install` sets it, and so does the VS Code extension in a trusted folder (with an Undo button), in both cases only when
+`.githooks` holds nothing but the hooks asent ships, so that nobody else's hooks are switched on.
+
+**An existing `core.hooksPath` (or a hook in `.git/hooks`) is never overridden**, because setting another path would
+switch those hooks off. asent then prints the one line to add to the existing pre-commit hook, and the extension shows
+it: `sh "$(git rev-parse --show-toplevel)/.githooks/pre-commit" || exit 1`. A hook file a person edited is never overwritten.
+
+**Every check on this page runs on the developer's machine, so it can be bypassed on purpose**: `git commit
+--no-verify`, rebase, `git am`, cherry-pick and fast-forwards (git runs no pre-commit hook for them), a branch without
+`.githooks/`, deleting or editing `.claude/`, `.githooks/`, `.mcp.json` or the guard's files, `disableAllHooks`, an
+untrusted folder, another Python's pip, `uv` or `poetry` without the venv activated, code that calls pip's internals, a
+program asent does not know, or rewritten git refs. They catch ordinary mistakes early and explain them. **The required
+`asent gate` check on every pull request is the guarantee**: it runs outside the developer's machine on the pull
+request's commits with the base commit's `.asent/`. Make it a required status check and protect the default branch
+(pull requests only).
+
+Also note: a hooks path that points into the repository means that later commits can add other git hooks to
+`.githooks/`, which git then runs; and the approval of the MCP server is by name, so a later commit that changes its
+command in `.mcp.json` is approved with it in a trusted folder. Review changes to `.githooks/`, `.claude/` and `.mcp.json`
+like code. A symlink or submodule anywhere in the index makes `asent check --staged` UNRESOLVED.
+
+A recorded run of every case: [docs/cavr-demo.md](docs/cavr-demo.md), "Using ASENT with an AI coding agent" and
+"The same check without a particular tool".
 
 ---
 
