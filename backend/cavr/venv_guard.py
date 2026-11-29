@@ -14,6 +14,11 @@ the venv: {"decision": "allow"} when the command installs nothing, {"decision": 
 hash-pinned pip arguments when every install is VERIFIED and rewritable, else {"decision": "block", "message"}.
 Every error and the deadline block.
 
+In a project that also has the Claude Code hook, pip is started with the hook's hash-pinned command. `pinned_request`
+recognises that form and reads the request it was made for from the plan file. Nothing in the command or the file is
+trusted: the request is verified again like any other, and pip runs only when that verification gives exactly the same
+arguments and the same file, byte for byte. A forged command can at most name a request that is VERIFIED anyway.
+
 Nothing in the project is executed: the venv's Python is never started to find its site-packages. A symlinked venv, a
 directory without pyvenv.cfg, or a foreign file at one of the paths is refused before anything is written.
 
@@ -29,6 +34,7 @@ from pathlib import Path
 
 from backend.cavr.agent_command import parse_command
 from backend.cavr.agent_hook_install import same_text
+from backend.cavr.capture import read_requirements_bytes
 from backend.cavr.local_run import CLOCK, DEADLINE_SECONDS, SETTINGS, bounded
 
 VENV_NAMES = (".venv", "venv")
@@ -41,6 +47,7 @@ SHIM_MARKER = "# asent-guard-shim"
 SHIPPED: frozenset[str] = frozenset()  # SHA-256 of the guard and the shims in earlier releases (they may be replaced)
 TOOLS = ("uv", "poetry")
 MAX_INPUT_BYTES = 1_000_000
+NOT_PINNED = "this is not exactly the hash-pinned install the Claude Code hook writes: {}"
 
 
 class GuardError(ValueError):
@@ -74,12 +81,13 @@ def answer(payload, settings=None, deadline: float = DEADLINE_SECONDS) -> dict:
             raise ValueError("tool or argv is not usable")
         if not all(isinstance(path, str) and Path(path).is_absolute() for path in (cwd, project)):
             raise ValueError("cwd and project must be absolute paths")
-        command = shlex.join([tool, *argv])
+        request, plan = pinned_request(argv) if tool == "pip" else (None, None)
+        command = shlex.join([tool, *(argv if request is None else request)])
         installs = parse_command(command, Path(cwd))
     except Exception as exc:
         return _blocked(f"the guard's input could not be used: {type(exc).__name__}: {exc}")
     if not installs:
-        return {"decision": "allow"}
+        return {"decision": "allow"} if request is None else _blocked(NOT_PINNED.format("its request is not an install"))
     kind, value = bounded(lambda: decide(installs, command, "Bash", {"command": command}, Path(cwd), settings, started,
                                          deadline, policy_start=Path(project), what="guard"), deadline)
     if kind == "late":
@@ -93,7 +101,39 @@ def answer(payload, settings=None, deadline: float = DEADLINE_SECONDS) -> dict:
     start = [*shlex.split(NO_PIP_CONFIG), "pip", "install"]  # the guard sets PIP_CONFIG_FILE itself
     if tool != "pip" or words[:len(start)] != start:
         return _blocked("the rewritten command is not a pip install")
-    return {"decision": "run", "argv": words[len(start) - 1:], "message": output["additionalContext"]}
+    pinned = words[len(start) - 1:]
+    if request is not None:
+        if pinned != argv:
+            return _blocked(NOT_PINNED.format("its options or its file differ from those of the verified install"))
+        data, _, problem = read_requirements_bytes(Path(pinned[-1]))
+        if problem or data != plan:
+            return _blocked(NOT_PINNED.format("the content of its file differs from the verified files"))
+    return {"decision": "run", "argv": pinned, "message": output["additionalContext"]}
+
+
+def pinned_request(argv: list[str]):
+    """(pip arguments of the request, plan file bytes) for the hook's hash-pinned form, (None, None) for another command.
+
+    ValueError when the command starts as the pinned form and is not it. The request is only what the file claims.
+    """
+    from backend.cavr.agent_hook import REQUEST_PREFIX
+    from backend.cavr.pip_shim import PIP_INSTALL_OPTIONS
+    start = ["install", *PIP_INSTALL_OPTIONS]
+    if argv[:len(start)] != start:
+        return None, None
+    if len(argv) < len(start) + 2 or argv[-2] != "-r" or not Path(argv[-1]).is_absolute():
+        raise ValueError(NOT_PINNED.format("it does not end with its file"))
+    data, text, problem = read_requirements_bytes(Path(argv[-1]))
+    if problem:
+        raise ValueError(NOT_PINNED.format(problem))
+    first = text.partition("\n")[0]
+    try:
+        request = json.loads(first[len(REQUEST_PREFIX):]) if first.startswith(REQUEST_PREFIX) else None
+    except (ValueError, RecursionError):
+        request = None
+    if not isinstance(request, list) or not request or not all(isinstance(word, str) for word in request):
+        raise ValueError(NOT_PINNED.format("its file does not name the request it was made for"))
+    return request, data
 
 
 def _blocked(why: str) -> dict:

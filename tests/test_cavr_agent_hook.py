@@ -116,7 +116,8 @@ def test_verified_is_rewritten_to_the_hash_pinned_install_and_asks_the_user(hook
     assert words[:4] == ["env", "PIP_CONFIG_FILE=/dev/null", "pip", "install"]
     assert words[4:4 + len(pip_shim.PIP_INSTALL_OPTIONS)] == list(pip_shim.PIP_INSTALL_OPTIONS)
     assert {"--require-hashes", "--no-deps", "--isolated"} <= set(words)
-    assert plan_file(updated["command"]).read_text() == f"pypdf=={PIN_VERSION} --hash=sha256:{PIN_SHA256}\n"
+    assert plan_file(updated["command"]).read_text() == (f'# asent-request: ["install", "pypdf=={PIN_VERSION}"]\n'
+                                                         f"pypdf=={PIN_VERSION} --hash=sha256:{PIN_SHA256}\n")
     assert f"VERIFIED pypdf=={PIN_VERSION}" in output["permissionDecisionReason"]
     assert "Time:" in output["additionalContext"] and "nothing else can be downloaded" in output["additionalContext"]
 
