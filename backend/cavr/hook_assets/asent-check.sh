@@ -1,7 +1,7 @@
 #!/bin/sh
 # ASENT CAVR check for Claude Code: a PreToolUse hook on the Bash tool (https://code.claude.com/docs/en/hooks).
 # Written by `asent init` or `asent hook install claude-code`; removed by `asent hook uninstall claude-code`.
-# asent-check-version: 3
+# asent-check-version: 4
 #
 # Fail closed. `asent hook claude-code` decides: exit 0 lets the command through (for a VERIFIED install, rewritten
 # to the hash-pinned install of the verified files), exit 2 blocks it with the reason on stderr for the agent.
@@ -39,7 +39,7 @@ fi
 # The input is JSON: a newline, tab or carriage return in the command is written \n, \t, \r; they become spaces.
 # The text is then searched twice: with quotes and backslashes removed (p''ip, pi\p) and with them turned into
 # spaces (C:\venv\pip.exe). Either match blocks.
-installers='(^|[^A-Za-z0-9_.-]|-m)(pip[0-9.]*|pipx|uvx?|poetry|pipenv|pdm|conda|mamba|micromamba|easy_install|pip-sync|rye)(\.exe)?([^A-Za-z0-9_-]|$)'
+installers='(^|[^A-Za-z0-9_.-]|-[A-Za-z]*m)(pip[0-9.]*t?|pipx|uvx?|poetry|pipenv|pdm|conda|mamba|micromamba|easy_install|pip-sync|pip-review|rye|hatch|pixi|piptools)(\.exe)?([^A-Za-z0-9_-]|$)'
 spaced=$(printf '%s' "$input" | sed 's/\\[nrt]/ /g')
 if printf '%s' "$spaced" | tr -d "'\"\\\\" | grep -Eiq "$installers" ||
    printf '%s' "$spaced" | tr "'\"\\\\" '   ' | grep -Eiq "$installers"; then

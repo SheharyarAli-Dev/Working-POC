@@ -1,0 +1,11 @@
+{
+  "repository": "/workspace/project",
+  "files": {
+    ".githooks/pre-commit": "unchanged",
+    ".githooks/pre-merge-commit": "unchanged"
+  },
+  "hooks_path": "set",
+  "existing": null,
+  "line": null,
+  "note": null
+}

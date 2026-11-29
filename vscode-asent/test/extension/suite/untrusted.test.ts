@@ -42,6 +42,22 @@ describe("ASENT extension (untrusted folder)", () => {
     assert.strictEqual((await api()).state().decision, "BLOCK", "the shown report is unchanged");
   });
 
+  it("the folder's .githooks are not connected", async () => {
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.deepStrictEqual(callsOf("git-hooks"), []);
+  });
+
+  it("saving a dependency file starts no CAVR check", async () => {
+    const document = await vscode.workspace.openTextDocument(path.join(FOLDER, "requirements.txt"));
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(document.uri, new vscode.Position(0, 0), "# edited\n");
+    await vscode.workspace.applyEdit(edit);
+    assert.strictEqual(await document.save(), true);
+    await new Promise((r) => setTimeout(r, 3000)); // twice the debounce time
+    assert.deepStrictEqual(callsOf("check"), []);
+    assert.strictEqual(hijacked(), false);
+  });
+
   it("Stop dashboard is allowed (it runs nothing) and, with none running, starts nothing", async () => {
     await vscode.commands.executeCommand("asent.stopDashboard");
     assert.deepStrictEqual(callsOf("dashboard"), []);

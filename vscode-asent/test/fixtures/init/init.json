@@ -13,5 +13,34 @@
     "terraform_dirs": []
   },
   "not_copied": [],
-  "starter": true
+  "starter": true,
+  "agent_hook": {
+    "repository": "/workspace/project",
+    "settings": "/workspace/project/.claude/settings.json",
+    "script": "/workspace/project/.claude/hooks/asent-check.sh",
+    "settings_changed": true,
+    "diff": "--- a/.claude/settings.json\n+++ b/.claude/settings.json\n@@ -0,0 +1,18 @@\n+{\n+  \"hooks\": {\n+    \"PreToolUse\": [\n+      {\n+        \"matcher\": \"Bash|Monitor\",\n+        \"hooks\": [\n+          {\n+            \"type\": \"command\",\n+            \"command\": \"sh \\\"${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh\\\"\",\n+            \"timeout\": 300,\n+            \"onFailure\": \"block\",\n+            \"statusMessage\": \"ASENT CAVR: checking package installs\"\n+          }\n+        ]\n+      }\n+    ]\n+  }\n+}\n",
+    "script_change": "write"
+  },
+  "venv_guard": {
+    "venv": null,
+    "files": {}
+  },
+  "git_hooks": {
+    "repository": "/workspace/project",
+    "files": {
+      ".githooks/pre-commit": "written",
+      ".githooks/pre-merge-commit": "written"
+    },
+    "hooks_path": "set",
+    "existing": null,
+    "line": null,
+    "note": null
+  },
+  "mcp": {
+    "repository": "/workspace/project",
+    "mcp_changed": true,
+    "settings_changed": true,
+    "diff": "--- a/.mcp.json\n+++ b/.mcp.json\n@@ -0,0 +1,11 @@\n+{\n+  \"mcpServers\": {\n+    \"asent\": {\n+      \"type\": \"stdio\",\n+      \"command\": \"asent\",\n+      \"args\": [\n+        \"mcp\"\n+      ]\n+    }\n+  }\n+}\n--- a/.claude/settings.json\n+++ b/.claude/settings.json\n@@ -14,5 +14,8 @@\n         ]\n       }\n     ]\n-  }\n+  },\n+  \"enabledMcpjsonServers\": [\n+    \"asent\"\n+  ]\n }\n"
+  }
 }

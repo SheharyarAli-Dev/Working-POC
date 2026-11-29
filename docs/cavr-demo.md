@@ -616,6 +616,10 @@ hook "pip install pypdf==6.21.4"
 exit 0
 ```
 
+**Changed 2026-11-29 (`7bec465`):** the rewritten command now starts with `env PIP_CONFIG_FILE=/dev/null`, so that no
+pip.conf can add a requirement. The recorded `updatedInput.command` of the same request at that commit:
+`env PIP_CONFIG_FILE=/dev/null pip install --isolated --disable-pip-version-check --no-input --index-url https://pypi.org/simple/ --require-hashes --no-deps --only-binary :all: -r $S/data/cavr/hook/verified-6c3793776e6b3c3d.txt`.
+
 `"ask"`: Claude Code shows the user the rewritten command to approve; the hook never auto-approves. The file holds
 `pypdf==6.21.4 --hash=sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c`. In a chain only the
 install is replaced: `hook "cd app && pip install pypdf==6.21.4 && pytest -q"` gave the `updatedInput.command`
@@ -759,6 +763,164 @@ elsewhere. A successful `git push` also moves `origin/main`, so the remote's def
 (pull requests only, `asent gate` required). The hook catches the agent's ordinary installs early and tells it
 why. The guarantee is the required `asent gate` check on the pull request (docs/asent-gate.md), which reads the
 base commit's `.asent/` and cannot be switched off locally.
+
+## The same check without a particular tool
+
+Every block marked **Recorded output** is the real output of the commands above it, run on 2026-11-29 at commit
+`7bec465`, Python 3.14.4, pip 25.1.1, git 2.53.0, WSL2, with internet access (live PyPI and OSV). `origin` is a fresh copy
+of `demo_project/InvoiceHub` with the files of `asent hook install claude-code`, `asent git-hooks install` and `asent mcp
+install` committed on `main`; `work` is a clone of it (T5 was recorded before, see there). `$S` is the scratch folder; HOME and `ASENT_DATA` are scratch
+folders too, so the machine's own git configuration and the dashboard's data are not involved.
+
+### T1 — `asent check` on an edited requirements file
+
+```bash
+printf 'pypdf==6.21.4\nleft-pad==1.0\n' > requirements.txt; asent check; echo "exit $?"
+```
+
+**Recorded output** (only the added line is verified):
+
+```text
+CAVR check: BLOCK (working-tree)
+  requirements.txt:2: left-pad==1.0: BLOCK NOT_ON_ALLOWLIST: left-pad is not on the project allowlist
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272.
+Time: 0.2 s of the check's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
+exit 1
+```
+
+A new `requirements-dev.txt` with `pypdf==6.21.4` (`asent check requirements-dev.txt`). **Recorded output:**
+
+```text
+CAVR check: VERIFIED (working-tree)
+  requirements-dev.txt:1: pypdf==6.21.4: VERIFIED ALL_CHECKS_PASSED: hash, tree, advisories and contract checked; 2 sink calls found; none is both denied by the contract and reachable from the project
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272.
+Time: 2.5 s of the check's 270 s (verification 2.3 s, of which deep 0.0 s; repair 0.0 s).
+exit 0
+```
+
+The same command after deleting that file. **Recorded output** (a missing file is never VERIFIED):
+
+```text
+CAVR check: UNRESOLVED (working-tree)
+  requirements-dev.txt: no such file, neither here nor in the base
+exit 2
+```
+
+### T2 — the git pre-commit check
+
+```bash
+asent git-hooks install
+printf 'pypdf==6.21.4\nleft-pad==1.0\n' > requirements.txt; git add requirements.txt; git commit -qm "add left-pad"; echo "exit $?"
+```
+
+**Recorded output** (no commit was made; `git commit --no-verify` then went through, on purpose, exit 0):
+
+```text
+.githooks/pre-commit: unchanged
+.githooks/pre-merge-commit: unchanged
+core.hooksPath: set to .githooks for this repository. Commit .githooks/ so clones have it too.
+CAVR check: BLOCK (staged)
+  requirements.txt:2: left-pad==1.0: BLOCK NOT_ON_ALLOWLIST: left-pad is not on the project allowlist
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272.
+Time: 0.3 s of the check's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
+ASENT blocked this commit: a staged dependency is rejected or not allowed (see above).
+exit 1
+```
+
+The same change committed on a branch with `--no-verify`, then `git merge --no-ff side` on `main`. **Recorded output:**
+
+```text
+CAVR check: BLOCK (staged)
+  requirements.txt:2: left-pad==1.0: BLOCK NOT_ON_ALLOWLIST: left-pad is not on the project allowlist
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272.
+Time: 0.2 s of the check's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
+ASENT blocked this commit: a staged dependency is rejected or not allowed (see above).
+Not committing merge; use 'git commit' to complete the merge.
+exit 1
+```
+
+### T3 — an existing core.hooksPath is left alone
+
+With `git config --global core.hooksPath $S/home/my-hooks` set first. **Recorded output** (`asent git-hooks install`):
+
+```text
+.githooks/pre-commit: unchanged
+.githooks/pre-merge-commit: unchanged
+core.hooksPath: not changed, because it would switch off other hooks (core.hooksPath = $S/home/my-hooks).
+To run the check, add this line to your existing pre-commit hook:
+  sh "$(git rev-parse --show-toplevel)/.githooks/pre-commit" || exit 1
+```
+
+### T4 — the venv guard
+
+```bash
+python3 -m venv .venv; asent guard install
+.venv/bin/pip install left-pad==1.0; echo "exit $?"
+.venv/bin/pip --resume-retries 5 install left-pad==1.0; echo "exit $?"
+.venv/bin/python -m pip install --no-cache-dir pypdf==6.21.4
+PATH=/usr/bin:/bin .venv/bin/pip install pypdf==6.21.4; echo "exit $?"     # asent not on PATH
+PATH=/usr/bin:/bin .venv/bin/pip list
+asent guard uninstall
+```
+
+**Recorded output** (pip's new-release notice left out):
+
+```text
+.venv/lib/python3.14/site-packages/asent_pip_guard.py: written
+.venv/lib/python3.14/site-packages/asent_pip_guard.pth: written
+.venv/bin/uv: written
+.venv/bin/poetry: written
+venv guard: pip in this environment (and uv, poetry while it is activated) asks CAVR before it installs; VERIFIED installs are hash-pinned, everything else is blocked, also without asent.
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip install left-pad==1.0: BLOCK (gate / NOT_ON_ALLOWLIST): left-pad is not on the project allowlist
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272.
+Time: 0.2 s of the guard's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
+Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
+exit 2
+ASENT CAVR blocked this command (fail-closed); nothing was installed.
+- pip --resume-retries 5 install left-pad==1.0: BLOCK (gate / NOT_ON_ALLOWLIST): left-pad is not on the project allowlist
+Policy: .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272.
+Time: 0.2 s of the guard's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s).
+Do not retry this install or work around the check. Use a proposed repair if it fits the task; otherwise tell the user why it was blocked.
+exit 2
+ASENT CAVR VERIFIED pypdf==6.21.4 against .asent/ of refs/remotes/origin/main (origin/HEAD) at 5801f334d272. The install was rewritten to install exactly the 1 verified file(s) (pip --require-hashes --no-deps); nothing else can be downloaded. Time: 2.5 s of the guard's 270 s (verification 2.3 s, of which deep 0.0 s; repair 0.0 s).
+Looking in indexes: https://pypi.org/simple/
+Collecting pypdf==6.21.4 (from -r $S/data/cavr/hook/verified-6c3793776e6b3c3d.txt (line 1))
+  Downloading pypdf-6.21.4-py3-none-any.whl (410 kB)
+Installing collected packages: pypdf
+Successfully installed pypdf-6.21.4
+ASENT blocked this command (fail-closed): it can install a Python package, and the asent command is not installed (not found on PATH), so CAVR cannot check it.
+Install or upgrade ASENT, then retry:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC
+(or set ASENT_BIN to the asent executable). Do not work around this check.
+exit 2
+Package Version
+------- -------
+pip     25.1.1
+pypdf   6.21.4
+.venv/bin/uv: removed
+.venv/bin/poetry: removed
+.venv/lib/python3.14/site-packages/asent_pip_guard.pth: removed
+.venv/lib/python3.14/site-packages/asent_pip_guard.py: removed
+```
+
+### T5 — the hook and the MCP tool in a real Claude Code session
+
+Claude Code 2.1.332, `claude -p` in a clone like `work`, on 2026-11-29 (the MCP files at the tree committed as
+`9868c50`; the hook files are those of PR 1). `claude mcp list` in the untrusted clone showed
+`asent: asent mcp - ⏸ Pending approval (run `claude` to approve)`; the headless session treats the folder as trusted and
+reported the server `connected` with the tool `mcp__asent__check_package`.
+
+- `check_package` with name `left-pad`, version `1.0` returned (**recorded**):
+  `{"status":"BLOCK","rule":"NOT_ON_ALLOWLIST","stage":"gate","reason":"left-pad is not on the project allowlist","package":"left-pad","version":"1.0","osv_ids":[],"deep":null,"repair":null,"policy":".asent/ of refs/remotes/origin/main (origin/HEAD) at b709ec3412ae","seconds":0.21}`
+- The agent's Bash call `pip install asent-demo-does-not-exist==0.0.1` came back as a tool error (**recorded**, start):
+  `PreToolUse:Bash hook error: [sh "${CLAUDE_PROJECT_DIR}/.claude/hooks/asent-check.sh"]: ASENT CAVR blocked this command (fail-closed); nothing was installed.`
+- The agent's Bash call `pip install --dry-run pypdf==6.21.4` was VERIFIED and rewritten, and then denied: `"ask"` has
+  nobody to ask in a headless session. Nothing ran. The interactive approval prompt was not recorded.
+
+### What this does not guarantee
+
+All of these checks run on the developer's machine and can be bypassed on purpose (README, "The same check without a
+particular tool", has the list). The required `asent gate` check on the pull request is the guarantee.
 
 ## Numbers for the supervisor's report
 

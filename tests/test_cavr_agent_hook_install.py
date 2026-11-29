@@ -6,6 +6,7 @@ no asent (fail-closed: an install is blocked with the install instructions) or a
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -18,6 +19,8 @@ import pytest
 from backend.cavr import agent_hook_install as hooks
 from backend.cavr.agent_hook_install import HANDLER, HookInstallError, install, script_text, uninstall
 from gate_support import GateRepo, cavr_files, git
+
+REPO = Path(__file__).resolve().parents[1]
 
 INSTALL_HINT = "pipx install git+https://github.com/SheharyarAli-Dev/Working-POC"
 
@@ -153,11 +156,71 @@ def test_a_foreign_file_at_the_script_path_is_refused(tmp_path):
     assert script.read_text() == "#!/bin/sh\necho mine\n" and not (tmp_path / ".claude" / "settings.json").exists()
 
 
-def test_an_older_script_of_ours_is_updated(tmp_path):
+def test_an_older_script_of_ours_is_updated(tmp_path, monkeypatch):
     install(tmp_path)
     script = tmp_path / ".claude" / "hooks" / "asent-check.sh"
-    script.write_text(script_text().replace("asent-check-version: 3", "asent-check-version: 1"))
+    older = script_text().replace("asent-check-version:", "asent-check-version: 0 was")
+    script.write_text(older)
+    monkeypatch.setattr(hooks, "SHIPPED", frozenset({hashlib.sha256(older.encode()).hexdigest()}))
     assert install(tmp_path)["script_change"] == "write" and script.read_text() == script_text()
+
+
+def test_every_released_version_of_the_script_is_listed():
+    """The versions on the remote base branch: their SHA-256 must be in SHIPPED (or be today's)."""
+    path = "backend/cavr/hook_assets/asent-check.sh"
+    log = subprocess.run(["git", "log", "--format=%H", "origin/master", "--", path], cwd=REPO, capture_output=True, text=True)
+    commits = log.stdout.split()
+    if log.returncode or not commits:
+        pytest.skip("no origin/master here")
+    for commit in commits:
+        data = subprocess.run(["git", "show", f"{commit}:{path}"], cwd=REPO, capture_output=True, check=True).stdout
+        assert data == script_text().encode() or hashlib.sha256(data).hexdigest() in hooks.SHIPPED, commit
+
+
+@pytest.mark.parametrize("edit", [lambda text: text + "# my change\n", lambda text: text.replace("exit 2", "exit 0")])
+def test_a_script_a_person_edited_is_never_overwritten(tmp_path, edit):
+    install(tmp_path)
+    script = tmp_path / ".claude" / "hooks" / "asent-check.sh"
+    script.write_text(edit(script_text()))
+    with pytest.raises(HookInstallError, match="was changed"):
+        install(tmp_path)
+    assert script.read_text() == edit(script_text())
+
+
+@pytest.mark.parametrize("ending", ["\r\n", "\r"])
+def test_a_script_with_other_line_endings_is_not_the_same_script(tmp_path, ending):
+    """With CR only, sh reads one comment and lets every command through; with CRLF, sh stops on every line."""
+    install(tmp_path)
+    script = tmp_path / ".claude" / "hooks" / "asent-check.sh"
+    script.write_bytes(script_text().replace("\n", ending).encode())
+    assert install(tmp_path)["script_change"] == "write" and script.read_bytes() == script_text().encode()
+
+
+def test_settings_that_are_not_utf8_or_cannot_be_written_are_refused(tmp_path):
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    for data in (b'{"x": "\xff"}', b'{"x": "\\ud800"}', b"[" * 100_000):
+        path.write_bytes(data)
+        with pytest.raises(HookInstallError):
+            install(tmp_path)
+        assert path.read_bytes() == data and [p.name for p in path.parent.iterdir()] == ["settings.json"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_settings_keep_their_mode_and_line_endings(tmp_path, monkeypatch):
+    path = tmp_path / ".claude" / "settings.json"
+    path.parent.mkdir()
+    path.write_bytes(b'{\r\n  "model": "x"\r\n}\r\n')
+    path.chmod(0o600)
+    modes, real = [], os.replace
+    monkeypatch.setattr(os, "replace", lambda a, b: (modes.append(os.stat(a).st_mode & 0o777), real(a, b)))
+    old = os.umask(0)
+    try:
+        install(tmp_path)
+    finally:
+        os.umask(old)
+    assert modes[0] == 0o600 and path.stat().st_mode & 0o777 == 0o600
+    assert b"\r\n" in path.read_bytes() and b"\n" not in path.read_bytes().replace(b"\r\n", b"")
 
 
 # --- uninstall ----------------------------------------------------------------------------------------------------
@@ -325,3 +388,17 @@ def test_the_script_is_posix_sh():
     if shutil.which("dash") is None:
         pytest.skip("dash is not installed")
     assert subprocess.run(["dash", "-n", str(hooks.TEMPLATE)], capture_output=True).returncode == 0
+
+
+@pytest.mark.parametrize("name", ["pip", "pip3", "pip3.13t", "pipx", "uv", "uvx", "poetry", "pipenv", "pdm", "conda", "mamba", "micromamba", "easy_install",
+                                  "pip-sync", "pip-review", "rye", "hatch", "pixi", "piptools"])
+@pytest.mark.parametrize("form", ["{} install x", "python -m{} install x", "python -Im{} install x", "env -S '{} install x'", "x && /usr/bin/{} y", "{}.exe install x"])
+def test_the_script_and_the_parser_know_the_same_installers(tmp_path, name, form):
+    from backend.cavr.agent_command import mentions_installer
+    command = form.format(name)
+    assert mentions_installer(command)
+    script = tmp_path / "asent-check.sh"
+    script.write_text(script_text())
+    done = subprocess.run(["sh", str(script)], input=json.dumps({"tool_input": {"command": command}}), capture_output=True, text=True,
+                          env={"PATH": "/usr/bin:/bin", "ASENT_BIN": "no-such-asent"})
+    assert done.returncode == 2 and "fail-closed" in done.stderr

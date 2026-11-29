@@ -41,8 +41,8 @@ from packaging.utils import canonicalize_name
 MAX_REQUIREMENTS_FILE_BYTES = 1_000_000
 MAX_REQUIREMENTS_FILES = 100
 
-PIP_PROGRAM = re.compile(r"^pip(\d+(\.\d+)?)?(\.exe)?$", re.IGNORECASE)
-PYTHON_PROGRAM = re.compile(r"^(python(\d+(\.\d+)?)?|py)(\.exe)?$", re.IGNORECASE)
+PIP_PROGRAM = re.compile(r"^pip(\d+(\.\d+)?t?)?(\.exe)?$", re.IGNORECASE)
+PYTHON_PROGRAM = re.compile(r"^(python(\d+(\.\d+)?t?)?w?|pypy(\d+(\.\d+)?)?|py)(\.exe)?$", re.IGNORECASE)
 VCS_PREFIX = re.compile(r"^(git|hg|svn|bzr)\+", re.IGNORECASE)
 COMMENT = re.compile(r"(^|\s+)#.*$")
 URL_CREDENTIALS = re.compile(r"(?<=://)[^/\s@]*@")
@@ -69,7 +69,7 @@ FLAG_OPTIONS = {
 # Options that take a value. `--requirement`, `--constraint` and `--hash` get special handling.
 VALUE_OPTIONS = {
     "--requirement", "--constraint", "--hash", "--target", "--config-settings", "--log", "--proxy",
-    "--retries", "--timeout", "--exists-action", "--cache-dir", "--cert", "--client-cert", "--root",
+    "--retries", "--resume-retries", "--timeout", "--exists-action", "--cache-dir", "--cert", "--client-cert", "--root",
     "--prefix", "--src", "--upgrade-strategy", "--progress-bar", "--root-user-action", "--report",
     "--global-option", "--only-binary", "--use-feature", "--use-deprecated", "--python",
     "--keyring-provider", "--platform", "--python-version", "--implementation", "--abi",

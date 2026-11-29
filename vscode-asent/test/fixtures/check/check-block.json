@@ -1,0 +1,41 @@
+{
+  "schema": "asent.check.v1",
+  "mode": "working-tree",
+  "status": "BLOCK",
+  "exit_code": 1,
+  "repository": "/workspace/project",
+  "base": {
+    "ref": "refs/remotes/origin/main",
+    "how": "origin/HEAD",
+    "sha": "496f626c810dd8d33d2a52e89f28c6611bede980"
+  },
+  "policy": ".asent/ of refs/remotes/origin/main (origin/HEAD) at 496f626c810d",
+  "files": [
+    {
+      "file": "requirements.txt",
+      "kind": "requirements",
+      "status": "BLOCK",
+      "rule": "DENYLIST",
+      "reason": "reqeusts is on the project denylist: typosquat of requests",
+      "rows": [
+        {
+          "line": 2,
+          "origin": "requirements.txt:2",
+          "requirement": "reqeusts==2.31.0",
+          "package": "reqeusts",
+          "version": "2.31.0",
+          "status": "BLOCK",
+          "stage": "gate",
+          "rule": "DENYLIST",
+          "reason": "reqeusts is on the project denylist: typosquat of requests",
+          "osv_ids": [],
+          "osv": null,
+          "deep": null,
+          "repair": null
+        }
+      ]
+    }
+  ],
+  "reasons": [],
+  "time": "Time: 0.0 s of the check's 270 s (verification 0.0 s, of which deep 0.0 s; repair 0.0 s)."
+}

@@ -26,6 +26,8 @@ function workspace(name: string, workspaceSettings: object): string {
   fs.mkdirSync(path.join(dir, ".asent"));
   fs.writeFileSync(path.join(dir, ".asent", "config.json"), "{}\n"); // only so that workspaceContains:.asent/** activates
   fs.writeFileSync(path.join(dir, "requirements.txt"), "pypdf==6.19.0\nreqeusts==2.31.0\n");
+  fs.mkdirSync(path.join(dir, ".githooks"));
+  fs.writeFileSync(path.join(dir, ".githooks", "pre-commit"), "#!/bin/sh\n"); // the stub answers for asent; nothing runs this file
   fs.mkdirSync(path.join(dir, ".vscode"));
   fs.writeFileSync(path.join(dir, ".vscode", "settings.json"), JSON.stringify(workspaceSettings, null, 2));
   for (const name of ["asent", STUB_NAME]) {

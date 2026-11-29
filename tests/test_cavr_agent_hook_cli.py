@@ -112,7 +112,8 @@ def test_init_merges_with_existing_claude_settings(tmp_path, capsys):
 def test_init_no_agent_hook(tmp_path, capsys):
     assert cli.main(["init", "--repository", str(tmp_path), "--no-agent-hook", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["agent_hook"] is None
-    assert not (tmp_path / ".claude").exists()
+    assert not (tmp_path / ".claude" / "hooks").exists()
+    assert "hooks" not in json.loads((tmp_path / ".claude/settings.json").read_text())  # only the MCP server's approval
 
 
 def test_init_reports_a_hook_that_cannot_be_installed(tmp_path, capsys):

@@ -2,7 +2,8 @@
 
 Local commands (no server): `init` writes a starter .asent/ for a project (and the Claude Code hook, see
 `hook`); `hook claude-code` answers one Claude Code PreToolUse call (backend/cavr/agent_hook.py) and
-`hook install|uninstall claude-code` writes or removes it in .claude/; `gate` decides one change
+`hook install|uninstall claude-code` writes or removes it in .claude/; `check` verifies changed dependency
+files (backend/cavr/local_check.py) and exits 0 VERIFIED, 1 REJECTED or BLOCK, 2 UNRESOLVED; `gate` decides one change
 (base -> head) of a git repository and exits 0 ACCEPT, 1 BLOCK, 2 REVIEW. With no arguments `gate`
 gates the current repository: its top level, head HEAD, base its default branch (gate/defaults.py).
 Every local command takes --json and then prints exactly one JSON document on stdout (for editors).
@@ -20,13 +21,15 @@ import httpx
 from backend.config import VERSION
 from backend.integrations.research_loader import load as load_research
 
-LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook')
+LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check','guard','git-hooks','mcp')
 
 def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
 
 def init_command(args):
+    from backend.cavr.local_run import clean_git_environment
     from backend.project_config.starter import init_project
+    clean_git_environment()  # git config is written below: only for the repository that was asked about
     try:report=init_project(Path(args.repository),force=args.force)
     except (FileExistsError,ValueError) as e:
         if args.json:emit_json({'error':str(e)})
@@ -37,18 +40,139 @@ def init_command(args):
         from backend.cavr.agent_hook_install import HookInstallError,install
         try:hook=install(Path(args.repository))
         except HookInstallError as e:hook_error=str(e)
+    guard,guard_error=None,None
+    if not args.no_venv_guard:  # pip / uv / poetry of the project's virtual environment
+        from backend.cavr.venv_guard import GuardError,install as install_guard
+        try:guard=install_guard(Path(args.repository))
+        except GuardError as e:guard_error=str(e)
+    git_hooks,git_hooks_error=None,None
+    if not args.no_git_hooks and is_top_level(args.repository):  # the pre-commit check; never overrides other hooks
+        from backend.cavr.git_hooks import GitHooksError,install as install_git_hooks
+        try:git_hooks=install_git_hooks(Path(args.repository))
+        except GitHooksError as e:git_hooks_error=str(e)
+    mcp,mcp_error=None,None
+    if not args.no_mcp:  # `asent mcp` for Claude Code: .mcp.json and its approval
+        from backend.cavr.agent_hook_install import HookInstallError
+        from backend.cavr.mcp_config import install as install_mcp
+        try:mcp=install_mcp(Path(args.repository))
+        except HookInstallError as e:mcp_error=str(e)
+    failed=2 if hook_error or guard_error or git_hooks_error or mcp_error else 0
     if args.json:
-        emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook})
-        return 2 if hook_error else 0
+        emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook,
+                   'venv_guard':{'error':guard_error} if guard_error else guard,
+                   'git_hooks':{'error':git_hooks_error} if git_hooks_error else git_hooks,
+                   'mcp':{'error':mcp_error} if mcp_error else mcp})
+        return failed
     for name in report['files']:print(name)
     if report['not_copied']:print('Not approved (not an exact pin): '+', '.join(report['not_copied']))
     print('Starter written. Review every file in .asent/, then remove "_starter" from .asent/config.json; until then every gate decision is REVIEW.')
     if hook_error:
         print(f'.asent/ was written, but the Claude Code hook was not installed: {hook_error} '
               'Fix that, then run `asent hook install claude-code`.',file=sys.stderr)
-        return 2
     if hook:print_hook(hook,'install')
+    if guard_error:
+        print(f'.asent/ was written, but the venv guard was not installed: {guard_error} '
+              'Fix that, then run `asent guard install`.',file=sys.stderr)
+    if guard:print_guard(guard,'install')
+    if git_hooks_error:
+        print(f'.asent/ was written, but the git pre-commit check was not installed: {git_hooks_error} '
+              'Fix that, then run `asent git-hooks install`.',file=sys.stderr)
+    if git_hooks:print_git_hooks(git_hooks)
+    if mcp_error:
+        print(f'.asent/ was written, but the MCP server was not configured: {mcp_error} '
+              'Fix that, then run `asent mcp install`.',file=sys.stderr)
+    if mcp:print_mcp(mcp)
+    return failed
+
+def print_mcp(result):
+    if result['diff']:print(result['diff'],end='' if result['diff'].endswith('\n') else '\n')
+    print('.mcp.json: '+('changed' if result['mcp_changed'] else 'unchanged'))
+    print('.claude/settings.json: '+('changed' if result['settings_changed'] else 'unchanged'))
+
+def mcp_command(args):
+    if args.mcp_action is None:
+        from backend.cavr.mcp_server import main as serve
+        return serve()
+    from backend.cavr.agent_hook_install import HookInstallError
+    from backend.cavr.mcp_config import install,uninstall
+    repository=Path(args.repository) if args.repository else repository_top()
+    try:result=(install if args.mcp_action=='install' else uninstall)(repository,dry_run=args.dry_run)
+    except HookInstallError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    if args.json:emit_json(result)
+    else:print_mcp(result)
     return 0
+
+def is_top_level(path):
+    from backend.gate.defaults import top_level
+    root=Path(path).expanduser().resolve()
+    top=top_level(root) if root.is_dir() else None
+    return top is not None and top.resolve()==root
+
+def print_git_hooks(result):
+    for name,change in result['files'].items():print(f'{name}: {change}')
+    if result['note']:print('note: '+result['note'])
+    state=result['hooks_path']
+    if state=='set':print('core.hooksPath: set to .githooks for this repository. Commit .githooks/ so clones have it too.')
+    elif state=='kept-existing':
+        print(f"core.hooksPath: not changed, because it would switch off other hooks ({result['existing']}).")
+        print('To run the check, add this line to your existing pre-commit and pre-merge-commit hooks (executable files):')
+        print('  '+result['line'])
+    elif state=='other-hooks':
+        print(f"core.hooksPath: not set, because git would then also run other hooks ({result['existing']}).")
+        print('Read them first; to switch them on together with the check:')
+        print('  '+result['line'])
+    else:print(f'core.hooksPath: {state}')
+
+def git_hooks_command(args):
+    from backend.cavr import git_hooks
+    from backend.cavr.local_run import clean_git_environment
+    clean_git_environment()
+    repository=Path(args.repository) if args.repository else Path.cwd()
+    try:
+        if args.git_hooks_action=='install':result=git_hooks.install(repository,auto=args.auto)
+        else:result=git_hooks.uninstall(repository,keep_files=args.keep_files)
+    except git_hooks.GitHooksError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    if args.json:emit_json(result)
+    else:print_git_hooks(result)
+    return 0
+
+def print_guard(result,action):
+    if result['venv'] is None:
+        print('venv guard: no virtual environment (.venv or venv) here'+
+              ('; run `asent guard install` after creating one' if action=='install' else ''))
+        return
+    for name,state in result['files'].items():print(f'{name}: {state}')
+    if action=='install':
+        own=[name for name,state in result['files'].items() if state=='kept-foreign']
+        print('venv guard: pip in this environment'+(' (and uv, poetry while it is activated)' if not own else '')+
+              ' asks CAVR before it installs; VERIFIED installs are hash-pinned, everything else is blocked, also without asent.')
+        if own:print('Not guarded, because the environment has its own: '+', '.join(own))
+
+def guard_command(args):
+    from backend.cavr import venv_guard
+    if args.guard_action=='check':
+        from backend.cavr.local_run import clean_git_environment
+        clean_git_environment()
+        return venv_guard.check(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout)
+    repository=Path(args.repository) if args.repository else repository_top()
+    try:result=(venv_guard.install if args.guard_action=='install' else venv_guard.uninstall)(repository,args.venv)
+    except venv_guard.GuardError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    if args.json:emit_json(result)
+    else:print_guard(result,args.guard_action)
+    return 0
+
+def repository_top():
+    from backend.gate.defaults import top_level
+    return top_level(Path.cwd()) or Path.cwd()
 
 def print_hook(result,action):
     if result['diff']:print(result['diff'],end='' if result['diff'].endswith('\n') else '\n')
@@ -65,10 +189,11 @@ def print_hook(result,action):
 def hook_command(args):
     if args.hook_action=='claude-code':
         from backend.cavr import agent_hook
+        from backend.cavr.local_run import clean_git_environment
+        clean_git_environment()
         return agent_hook.main(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout,sys.stderr)
     from backend.cavr.agent_hook_install import HookInstallError,install,uninstall
-    from backend.gate.defaults import top_level
-    repository=Path(args.repository) if args.repository else (top_level(Path.cwd()) or Path.cwd())
+    repository=Path(args.repository) if args.repository else repository_top()
     try:result=(install if args.hook_action=='install' else uninstall)(repository,dry_run=args.dry_run)
     except HookInstallError as e:
         if args.json:emit_json({'error':str(e)})
@@ -119,6 +244,15 @@ def report_command(args):
     else:print(local_report.render(report,path),end='')
     return 0
 
+def check_command(args):
+    from backend.cavr.local_check import check,render
+    from backend.cavr.local_run import clean_git_environment
+    clean_git_environment(keep_index=args.staged)
+    out=sys.stdout  # a late check thread may still have stdout redirected
+    report=check(Path(args.repository) if args.repository else Path.cwd(),args.files or None,staged=args.staged)
+    print(json.dumps(report,indent=2,default=str)+'\n' if args.json else render(report),end='',file=out)
+    return report['exit_code']
+
 def dashboard_port(text):
     from backend.commands.dashboard import port_type
     return port_type(text)
@@ -140,7 +274,7 @@ def dashboard_command(args):
     return 0
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(prog='asent',description='ASENT assurance gate. Local: init, gate, report, doctor, dashboard, hook. Server commands need scripts/start.sh (or asent dashboard) first.')
+    parser=argparse.ArgumentParser(prog='asent',description='ASENT assurance gate. Local: init, gate, report, doctor, dashboard, hook, check. Server commands need scripts/start.sh (or asent dashboard) first.')
     parser.add_argument('--url',default=os.environ.get('ASENT_URL','http://127.0.0.1:8000'))
     parser.add_argument('--version',action='store_true',help='print the ASENT version and exit')
     parser.add_argument('--json',dest='json_top',action='store_true',help='with --version: print it as JSON')
@@ -163,6 +297,34 @@ def main(argv=None):
     sub.add_parser('capabilities')
     p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed) and the Claude Code hook');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
     p.add_argument('--no-agent-hook',action='store_true',help='do not write the Claude Code hook into .claude/')
+    p.add_argument('--no-mcp',action='store_true',help='do not write .mcp.json or enable the server in .claude/settings.json')
+    p.add_argument('--no-git-hooks',action='store_true',help='do not write .githooks/pre-commit or set core.hooksPath')
+    p.add_argument('--no-venv-guard',action='store_true',help='do not write the pip / uv / poetry guard into the project venv')
+    p=sub.add_parser('mcp',help='an MCP server on stdin/stdout with one tool, check_package(name, version); `mcp install`, `mcp uninstall` (.mcp.json)')
+    actions=p.add_subparsers(dest='mcp_action')
+    for name in ('install','uninstall'):
+        q=actions.add_parser(name,parents=[json_flag],help=f'{name} the server in .mcp.json and .claude/settings.json')
+        q.add_argument('--repository',help='project top level (default: the git repository containing the current folder)')
+        q.add_argument('--dry-run',action='store_true',help='show the diff, write nothing')
+    p=sub.add_parser('git-hooks',help='the git pre-commit check of staged dependency files: `git-hooks install`, `git-hooks uninstall`')
+    actions=p.add_subparsers(dest='git_hooks_action',required=True)
+    q=actions.add_parser('install',parents=[json_flag],help='write .githooks/pre-commit; set core.hooksPath unless other hooks exist')
+    q.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
+    q.add_argument('--auto',action='store_true',help="(the editor) write no file; connect only a .githooks that is exactly asent's")
+    q=actions.add_parser('uninstall',parents=[json_flag],help='unset core.hooksPath when it is ours; remove an unmodified pre-commit')
+    q.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
+    q.add_argument('--keep-files',action='store_true',help='keep .githooks/ and do not connect it automatically again')
+    p=sub.add_parser('guard',help="the project venv's pip / uv / poetry guard: `guard install`, `guard uninstall`")
+    guards=p.add_subparsers(dest='guard_action',required=True)
+    guards.add_parser('check',help='(run by the guard) answer one command read as JSON on stdin')
+    for name in ('install','uninstall'):
+        q=guards.add_parser(name,parents=[json_flag],help=f'{name} the guard in .venv (else venv) of the repository')
+        q.add_argument('--repository',help='project top level (default: the git repository containing the current folder)')
+        q.add_argument('--venv',help='the virtual environment, inside the project')
+    p=sub.add_parser('check',parents=[json_flag],help='verify changed dependency files with CAVR and the base policy; exit 0 VERIFIED, 1 REJECTED/BLOCK, 2 UNRESOLVED')
+    p.add_argument('files',nargs='*',help='dependency files (default: every one that differs from the remote base)')
+    p.add_argument('--staged',action='store_true',help='check what is staged for commit (HEAD -> index)')
+    p.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
     p=sub.add_parser('hook',help='the Claude Code hook: `hook claude-code` (run by Claude Code), `hook install claude-code`, `hook uninstall`')
     hooks=p.add_subparsers(dest='hook_action',required=True)
     hooks.add_parser('claude-code',help='answer one PreToolUse call read on stdin: exit 0 allow, 2 block (reason on stderr)')
@@ -189,6 +351,10 @@ def main(argv=None):
     if args.action=='doctor':return doctor_command(args)
     if args.action=='dashboard':return dashboard_command(args)
     if args.action=='hook':return hook_command(args)
+    if args.action=='check':return check_command(args)
+    if args.action=='guard':return guard_command(args)
+    if args.action=='git-hooks':return git_hooks_command(args)
+    if args.action=='mcp':return mcp_command(args)
     if args.action=='report' and (args.run is None or args.legacy_run is not None):return report_command(args)
     with httpx.Client(base_url=args.url,timeout=180,trust_env=False) as client:
         def call(method,path,body=None):

@@ -404,3 +404,514 @@ def test_a_shell_reading_a_pipe_without_an_installer_passes(cwd):
 def test_a_runner_that_names_an_installer_it_cannot_place_blocks(command, cwd):
     installs = parse_command(command, cwd)
     assert installs and all(install.problem for install in installs), installs
+
+
+# --- review of PR 2: options before the subcommand, and installers read by what is known to be harmless ----------
+
+def _pip_general_options():
+    from pip._internal.cli import cmdoptions
+    for make in cmdoptions.general_group["options"]:
+        option = make()
+        for name in option._long_opts + option._short_opts:
+            yield [name, "5"] if option.takes_value() else [name]
+            if option.takes_value() and name.startswith("--"):
+                yield [f"{name}=5"]
+
+
+@pytest.mark.parametrize("options", list(_pip_general_options()), ids=" ".join)
+def test_an_install_after_any_general_option_of_the_real_pip_is_found(options, cwd):
+    """Verified, verified and refused by the capture, or blocked: never read as `not an install`."""
+    for command in (f"pip {' '.join(options)} install evil==1", f"python -m pip -q {' '.join(options)} install evil==1"):
+        installs = parse_command(command, cwd)
+        assert installs and all(i.problem or i.pip_argv[-2:] == ["install", "evil==1"] for i in installs), command
+
+
+@pytest.mark.parametrize("command", ["pip --time 60 install x==1", "pip --new-option 5 install x==1", "pip --new-option 5 download x",
+                                     "pip instal x==1", "pip sync r.txt", "pip --new-option list install x==1",
+                                     "python --check-hash-based-pycs always -m pip install x==1", "python --new -m pip install x==1",
+                                     "pip --new-option 5 list", "pip --new-option=5 newsub check"])
+def test_pip_forms_cavr_does_not_know_are_not_passed(command, cwd):
+    installs = parse_command(command, cwd)
+    assert installs, command
+    if "always -m pip install" not in command:  # this one is read and verified; the others block unread
+        assert all(install.problem for install in installs), installs
+
+
+@pytest.mark.parametrize("command", ["pip --timeout 60 list", "pip -vv show install", "pip --cache-dir /x freeze",
+                                     "pip config list", "pip cache purge", "pip hash x.whl", "pip help install", "pip -V", "pip",
+                                     "python --version", "python --check-hash-based-pycs always -m pip list", "pip inspect", "pip index versions x"])
+def test_pip_commands_that_install_nothing_still_pass(command, cwd):
+    assert parse_command(command, cwd) == []
+
+
+@pytest.mark.parametrize("command", [
+    "uv remove requests", "uv version --bump patch", "uv export", "uv tree", "uv format", "uv self update", "uv brandnew x", "uv pip compile r.in",
+    "uv pip --quiet install x==1", "uv pip brandnew", "uv --directory x pip install y", "poetry remove x", "poetry build", "poetry brandnew",
+    "poetry --brandnew x add y", "pipx brandnew", "pipx --quiet install x", "conda remove x", "conda brandnew", "pipenv --python 3.11 install",
+    "pipenv uninstall x", "pdm remove x", "pdm brandnew", "rye remove x", "rye brandnew"])
+def test_installer_commands_that_are_not_known_to_be_harmless_block(command, cwd):
+    installs = parse_command(command, cwd)
+    assert installs and all(i.problem for i in installs), installs
+
+
+@pytest.mark.parametrize("command", [
+    "uv --version", "uv pip list", "uv pip freeze", "uv pip show x", "uv pip check", "uv pip tree", "uv pip uninstall x", "uv cache clean",
+    "uv python list", "uv help", "uv venv", "uv init", "uv version", "uv export --frozen", "uv tree --frozen", "poetry show", "poetry --version",
+    "poetry check", "poetry -q show x", "poetry env info", "poetry version patch", "poetry export", "pipx list", "pipx --version", "pipx uninstall x",
+    "conda list", "conda --version", "conda info", "conda activate x", "pipenv --venv", "pipenv graph", "pdm list", "rye show"])
+def test_installer_commands_that_install_nothing_still_pass_2(command, cwd):
+    assert parse_command(command, cwd) == []
+
+
+# --- review of the fix commits: what CAVR does not know is not harmless -----------------------------------------
+
+HIDDEN = [
+    'bash -euo pipefail -c "pip install evil"',
+    'bash -eo pipefail -c "pip install evil"',
+    'bash -co pipefail "pip install evil"',
+    'bash --rcfile x -c "pip install evil"',
+    'bash --init-file x -ic "pip install evil"',
+    'bash -c - "pip install evil"',
+    'bash --newopt x -c "pip install evil"',
+    'bash $X "pip install evil"',
+    'cat <<EOF\n$(pip install evil)\nEOF',
+    'cat <<EOF\n`pip install evil`\nEOF',
+    'cat <<-EOF\n\t$(pip install evil)\n\tEOF',
+    'cat <<EOF\nx\nEO\\\nF\npip install evil',
+    'cat <<EOF\n${X:-$(pip install evil)}\nEOF',
+    'echo ${X:-$(pip install evil)}',
+    'echo "${X:-`pip install evil`}"',
+    'echo $(( $(pip install evil) ))',
+    'echo $((pip install evil) 2>&1 | (cat))',
+    'echo ${X:-${Y:-$(pip install evil)}}',
+    'echo "${X:-"$(pip install evil)"}"',
+    'echo $(case x in a) pip install evil;; esac)',
+    'echo "$(echo ")" ; echo "$(echo ")")"; pip install evil)"',
+    'echo $(echo a # )\npip install evil)',
+    'echo $(cat <<E\n)\nE\npip install evil)',
+    'echo ${X:-<(pip install evil)}',
+    'echo a\r# ; pip install evil',
+    'cat <<EOF\r\nx\r\nEOF\r\npip install evil',
+    'sudo -Eu app pip install evil',
+    'sudo --user app pip install evil',
+    'sudo -R /x pip install evil',
+    'sudo FOO=1 pip install evil',
+    'sudo PIP_INDEX_URL=x pip install evil',
+    'sudo -s "pip install evil"',
+    'sudo -i pip install evil',
+    'sudo -- FOO=1 pip install evil',
+    'env -iu FOO pip install evil',
+    'env -S"pip install evil"',
+    'env -vS "pip install evil"',
+    'env --split="pip install evil"',
+    'env -a name pip install evil',
+    'env FOO+=1 pip install evil',
+    'env -- FOO=1 pip install evil',
+    'env A=$X pip install evil',
+    'command -- pip install evil',
+    'command -p -- pip install evil',
+    'exec -- pip install evil',
+    'nohup -- pip install evil',
+    'nice -- pip install evil',
+    'time -- pip install evil',
+    'timeout 5 -- pip install evil',
+    'timeout -- 5 pip install evil',
+    'setsid -w pip install evil',
+    'setsid -f pip install evil',
+    '/usr/bin/time -v pip install evil',
+    '/usr/bin/time -f %e pip install evil',
+    'exec -cl pip install evil',
+    'stdbuf --output L pip install evil',
+    'timeout -vk 5 10 pip install evil',
+    'coproc pip install evil',
+    'builtin command pip install evil',
+    'su -c"pip install evil"',
+    'su --comm="pip install evil"',
+    'script -c"pip install evil"',
+    'chronic pip install evil',
+    'unbuffer uvx evil',
+    'mywrap python3 -m pip install evil',
+    'PATH+=:/x pip install evil',
+    'a[0]=1 pip install evil',
+    '{fd}>log pip install evil',
+    'poetry add evil run',
+    'poetry add run',
+    'poetry install run',
+    'pipenv install evil run',
+    'conda install evil run',
+    'pdm add evil run',
+    'rye add evil run',
+    'micromamba -n run install evil',
+    'conda run -n test pip install evil',
+    'conda run -n test python -m pip install evil',
+    'docker exec node pip install evil',
+    'strace -o test pip install evil',
+    'pip --foo $SUB evil',
+    'pip --foo inst{all,} evil',
+    'pip --foo newsub x',
+    'pip --foo newsub check',
+    'pip --log {a,install} list',
+    'pip config edit --editor x',
+    'python -m pip.__main__ install evil',
+    'python -m pipenv install',
+    'python -m pdm add evil',
+    'python -m easy_install evil',
+    'python -m piptools sync',
+    'python -m hatch env create',
+    'python -m venv --upgrade-deps v',
+    'python -m coverage run -m pip install evil',
+    'python .venv/lib/site-packages/pip install evil',
+    'python3.13t -m pip install evil',
+    'pypy3 -m pip install evil',
+    'pip3.13t install x',
+    'py -3 -m pip install evil',
+    'echo evil | xargs python3 -mpip install',
+    'xargs python -Impip install',
+    'echo "python3 -mpip install evil" | sh',
+    '$PY -m pip wheel evil',
+    '"$VIRTUAL_ENV/bin/python" -m pip download evil',
+    '~/venv/bin/python -m pip wheel evil',
+    'P=pip; S=install; $P $S evil',
+    'pdm -c config add evil',
+    'micromamba -n list install evil',
+    'poetry -vC list add evil',
+    'hatch env create',
+    'hatch test',
+    'hatch dep sync',
+    'hatch run test',
+    'pixi add evil',
+    'pip-review --auto',
+    'pdm run script.py',
+    'uv.exe pip install evil',
+    'pipx.exe install evil',
+    'poetry.exe add evil',
+    '{pip,install,evil}',
+    '/usr/bin/pi? install evil',
+    '/usr/bin/pi[p] install evil',
+    'trap "pip install evil" EXIT',
+    '. /dev/stdin <<< "pip install evil"',
+    '. <(echo pip install evil)',
+    'bash <(echo pip install evil)',
+    'echo pip install evil | bash /dev/stdin',
+    'fish -c "pip install evil"',
+    'busybox sh -c "pip install evil"',
+    'echo pip install evil | source /dev/stdin',
+    'git rebase --exec "pip install evil" main',
+    'make PIP="pip install evil"',
+    'UV_VENV_SEED=1 uv venv',
+    'uv venv --seed=true',
+    'docker run img pip brandnew x',
+    'docker exec c bash -c "pip install a==1; uv sync"',
+    'fish -c"pip install evil"',
+    "bash -c '$0 $1 $2' pip install evil",
+    'set -- pip install evil; "$@"',
+    'CMD="pip install evil"; $CMD',
+    'CMD="pip install evil"; bash -c "$CMD"',
+    'CMD="pip install evil"; eval $CMD',
+    'time { pip install evil; }',
+    'time FOO=1 pip install evil',
+    '! time pip install evil',
+    'case x in x) pip install evil;; esac',
+    '"${X:-"\'$(pip install evil)\'"}"',
+    'echo ${X:-"\'$(pip install evil)\'"}',
+    'git -c alias.x="!pip install evil" x',
+    'python -m pip._internal install evil',
+    'timeout $T pip install evil',
+    'sudo -u $U pip install evil',
+    'for p in pip; do $p $S evil; done',
+    'bash -oextendedglob -c "pip install evil"',
+    'pip install -U a==1 && cat <<E\n$(pip install evil)\nE',
+    'cat <<EOF\npip install evil',
+    'echo $(cat <<$X\n)\n$X\npip install evil)',
+]
+
+
+@pytest.mark.parametrize("command", HIDDEN)
+def test_an_install_is_never_read_as_no_install(command, cwd):
+    """Verified, or blocked, but never passed untouched; and what is verified is not all of it when a second one hides."""
+    installs = parse_command(command, cwd)
+    assert installs, command
+    assert any(i.problem or "evil" in " ".join(i.pip_argv) or "a==1" not in " ".join(i.pip_argv) for i in installs), installs
+
+
+HARMLESS = [
+    'ls -la',
+    'git status && pytest -q',
+    'git commit -m "pip install x works"',
+    'git commit -m "$(cat <<\'EOF\'\ndon\'t pip install (x)\nEOF\n)"',
+    'echo "pip install x" > notes',
+    'grep -rn "pip install" docs | head',
+    'cat README.md | grep pip',
+    'pip list',
+    'pip --version',
+    'pip show x',
+    'python -m pip list',
+    'python -c "print(1)"',
+    'python app.py --add x',
+    'source ~/venv/bin/activate && pytest',
+    'for f in *.py; do python "$f"; done',
+    '"$BIN" "$f"',
+    'echo $((1+2))',
+    'echo $((a<<2))',
+    'echo ${X:-y}',
+    'echo "${X}"',
+    'npm install',
+    'apt-get install -y python3-pip',
+    'brew install pipx',
+    'which pip',
+    'poetry run pytest',
+    'poetry run python app.py',
+    'conda run -n prod pytest',
+    'docker run --name pip img ls',
+    'docker exec c grep -r python src',
+    'uv venv',
+    'hatch version',
+    'cat > f <<EOF\npip install x\nEOF',
+    "cat > f <<'EOF'\n$(pip install x)\nEOF",
+    'bash -euo pipefail -c "ls"',
+    'bash script.sh',
+    'timeout 5 make',
+    'sudo -u app ls',
+    'curl -sSL https://x | tar xz',
+    'rm -rf build/*',
+    "awk '{print $1}' f",
+    'find . -name "*.py"',
+    'env FOO=1 ls',
+    'ssh host pip install x',
+    'asent check --staged',
+    'poetry -C sub run pytest',
+    'ls {a,b}',
+    '[ -f x ] && echo y',
+    '[[ -f x ]]',
+    'time pytest',
+    'rg "uv add" -n',
+    'pytest -k "pip and install"',
+    'trap "rm -f x" EXIT',
+    'echo $(case x in a) ls;; esac)',
+    'python -m venv v',
+    'python -m pytest tests',
+    'make install',
+    'nox -s lint',
+    'export A=1',
+    'gh pr create --body "run pip install x"',
+    'ruff check tests/pip/install.py',
+    'uv --version',
+    'pip cache dir',
+    'pdm run pytest',
+    'P=venv/bin/pip; $P list',
+    '~/bin/tool --x && ls',
+]
+
+
+@pytest.mark.parametrize("command", HARMLESS)
+def test_commands_without_an_install_still_pass(command, cwd):
+    assert parse_command(command, cwd) == []
+
+
+@pytest.mark.parametrize("command", ["cat <<'EOF'\n$(pip install evil)\nEOF", "cat <<\\EOF\n`pip install evil`\nEOF", "cat <<EOF\n\\$(pip install evil)\nEOF",
+                                     "echo '${X:-$(pip install evil)}'", "echo \"\\$(pip install evil)\""])
+def test_text_the_shell_does_not_expand_is_not_an_install(command, cwd):
+    assert parse_command(command, cwd) == []
+
+
+def test_every_part_of_a_mixed_line_is_reported(cwd):
+    found = parse_command("pip install a==1 && cat <<E\n$(pip install evil==1)\nE", cwd)
+    assert [i.pip_argv[-1] for i in found] == ["a==1", "evil==1"] and found[1].no_rewrite
+    found = parse_command("docker exec c bash -c 'pip install a==1; uv sync'", cwd)
+    assert found and all("NoneType" not in (i.problem or "") for i in found)
+
+
+@pytest.mark.parametrize("wrapper", ["sudo -E", "sudo -nu app", "sudo --user=app", "sudo --user app", "sudo -- FOO=1", "doas -u app", "env -i", "env -iu FOO", "env --", "command --",
+                                     "command -p --", "exec -cl", "exec -a x", "nohup --", "setsid -w", "time -p", "/usr/bin/time -f %e", "nice -10", "nice -n5",
+                                     "nice --adjustment 5", "timeout -vk 5 10", "timeout 5 --", "timeout --signal=KILL 5", "stdbuf -oL", "stdbuf --output L"])
+def test_a_known_wrapper_option_leaves_a_rewritable_install(wrapper, cwd):
+    command = f"{wrapper} pip install a==1"
+    install = one(command, cwd)
+    assert install.pip_argv == ["pip", "install", "a==1"] and install.problem is None, install
+    assert segment(command, install) == "pip install a==1"
+
+
+@pytest.mark.parametrize("command", ["sudo -D /x pip install -r r.txt", "sudo -i pip install -r r.txt", "env -C /x pip install -r r.txt",
+                                     "env --chdir=/x pip install -r r.txt", "env -iC /x pip install -r r.txt"])
+def test_a_wrapper_that_changes_the_directory_blocks(command, cwd):
+    assert one(command, cwd).problem
+
+
+MORE_HIDDEN = [
+    'echo "$(echo \'(\' ; pip install evil)"',
+    'echo $(echo \\) ; pip install evil)',
+    'x=${Y:=`pip install evil`}',
+    'echo "${X:-\'}$(pip install evil)"',
+    'echo "a${X:-}}"; pip install evil',
+    'cat <<A <<B\n$(x)\nA\n$(pip install evil)\nB',
+    'cat <<"A"\nx\nA\npip install evil',
+    'cat <<A\n"$(pip install evil)"\nA',
+    "cat <<A\n'$(pip install evil)'\nA",
+    'echo $[ $(pip install evil) ]',
+    'cat <<-A\n\tx\n\tA\npip install evil',
+    'if pip install evil; then :; fi',
+    'while ! pip install evil; do :; done',
+    'until pip install evil; do :; done',
+    'f() { pip install evil; }; f',
+    'function f { pip install evil; }',
+    '[[ -n $(pip install evil) ]]',
+    '(( x = $(pip install evil) ))',
+    'select x in a; do pip install evil; done',
+    'sudo -u app -- env -i PATH=x nice -n 5 pip install evil',
+    'env -i bash -euo pipefail -c "cd x && pip install evil"',
+    'nohup bash -lc "pip install evil" &',
+    'xargs -a f pip install',
+    'exec 3>&1 pip install evil',
+    '>log pip install evil',
+    '2>/dev/null pip install evil',
+    'python3 -Im pip install evil',
+    'python -bb -OO -mpip install evil',
+    'python -X dev -m pip install evil',
+    'python -m "pip" install evil',
+    'python -m pip$X install evil',
+    'uv tool run ruff',
+    'pip install $(cat r.txt)',
+    'pip install evil # x',
+    'pip3.12 -q install evil',
+    'sudo -E /usr/bin/python3 -m pip install evil',
+    'a=1 b=2 pip install evil',
+    'A="x y" pip install evil',
+    "trap -- 'pip install evil' 0",
+    'su - app -c "pip install evil"',
+    'su app -lc "pip install evil"',
+    'runuser -l app -c "pip install evil"',
+    'doas pip install evil',
+    'pkexec pip install evil',
+    'gosu app pip install evil',
+    'su-exec app pip install evil',
+    'chroot /x pip install evil',
+    'tini -- pip install evil',
+    'dumb-init pip install evil',
+    'caffeinate pip install evil',
+    'systemd-run pip install evil',
+    'at now <<< "pip install evil"',
+    'echo "pip install evil" | at now',
+    'crontab - <<< "* * * * * pip install evil"',
+    'docker run --entrypoint pip img install evil',
+    'kubectl exec pod -- pip install evil',
+    'nix-shell -p x --run "pip install evil"',
+    'tmux new -d "pip install evil"',
+    'screen -dm pip install evil',
+    'watch pip install evil',
+    'parallel pip install ::: evil',
+    'make -f - <<< "all:; pip install evil"',
+    'perl -e \'system("pip install evil")\'',
+    'awk \'BEGIN{system("pip install evil")}\'',
+    'git bisect run pip install evil',
+    'npx -y x pip install evil',
+    'direnv exec . pip install evil',
+    'mise x -- pip install evil',
+    'nox -s x -- pip install evil',
+    'pre-commit run pip install',
+    'python3 -m pip.__main__ install evil',
+    'PIP=pip; "${PIP}" download evil',
+    'PIP="python -m pip"; $PIP wheel evil',
+    'alias p="pip install"; p evil',
+    'cmd.exe /c pip install evil',
+    'powershell -c "pip install evil"',
+    'pwsh -Command pip install evil',
+    'pip\tinstall\tevil',
+    'pi\\\np install evil',
+    'pip install\\\n evil',
+    'eval "pip install evil"',
+    'eval -- pip install evil',
+    "eval $'pip\\x20install evil'",
+    "$'pip' install evil",
+    "bash -c $'pip install evil'",
+    'sh -ec "pip install evil"',
+    'bash --login -c "pip install evil"',
+    'bash -O extglob -c "pip install evil"',
+    'zsh -fc "pip install evil"',
+    'command -pv pip; pip install evil',
+    'timeout 5s pip install evil',
+    'timeout 1h30m -- pip install evil',
+    'nice pip install evil',
+    'nice -5 pip install evil',
+    'time -f "%e %U" pip install evil',
+    'conda run -p /x pip install evil',
+    'conda run --no-capture-output -n e python -m pip install evil',
+    'poetry -q run pip install evil',
+    'poetry -C x run pip install evil',
+    'pipenv run python -m pip install evil',
+    'docker compose run --rm web pip install evil',
+    'docker-compose exec web pip install evil',
+    'podman run -it img sh -c "pip install evil"',
+    '{ pip install evil; } 2>&1 | tee x',
+    '! pip install evil',
+    'x && { pip install evil; }',
+    'pip  -v --log x install evil',
+    'pip --python x install evil',
+    'uvx evil',
+    'uv run --with evil x',
+    'uv -q pip install evil',
+    'uv pip install evil',
+    'hatch run pip install evil',
+    'pdm run pip install evil',
+    'echo a;pip install evil',
+    'echo a&pip install evil',
+    'echo a|pip install evil',
+    'echo ;;\npip install evil',
+    'echo a\npip install evil',
+    'pip install evil\r\n',
+    'echo $(( 1 + `pip install evil` ))',
+    'echo ${#X}; pip install evil',
+    'echo $#; pip install evil',
+    'echo a#b; pip install evil',
+    'echo ${X#a}; pip install evil',
+    'echo ${X/#a/$(pip install evil)}',
+    'echo ${X//\\}/}; pip install evil',
+    "echo ${X:-'}'}; pip install evil",
+    'echo "${X%"}"}"; pip install evil',
+    'case $x in (a) pip install evil;; esac',
+    'case x in a|b) pip install evil ;& esac',
+    'echo "x" <(pip install evil)',
+    'tee >(pip install evil)',
+    'diff <(ls) <(pip install evil)',
+    'cat <<EOF | sh\npip install evil\nEOF',
+    "sh <<'EOF'\npip install evil\nEOF",
+    'bash -s <<< "pip install evil"',
+    'bash < <(echo pip install evil)',
+    'source <(curl x | grep pip install)',
+    'sh -c "$(cat <<EOF\npip install evil\nEOF\n)"',
+    'set -- pip install evil\n"$@"',
+    'a=(pip install evil); "${a[@]}"',
+    'read -r c <<< "pip install evil"; $c',
+    'printf -v c "pip install evil"; $c',
+    'mapfile c <<< "pip install evil"; ${c[0]}',
+    'c=pip\\ install\\ evil; $c',
+    'c=pip; c+=" install evil"; $c',
+    'declare c="pip install evil"; $c',
+    'env c="pip install evil" sh -c \'$c\'',
+    'c="pip install evil" sh -c \'$c\'',
+    'export c="pip install evil"; sh -c \'$c\'',
+    'BASH_ENV=<(echo pip install evil) bash -c ls',
+    'PROMPT_COMMAND="pip install evil" bash -i',
+    'python -m pip config edit',
+    'conda create -n x python',
+    'conda env create -f x.yml',
+    'mamba env update',
+    'pip-compile r.in',
+    'poetry lock',
+    'uv self update',
+    'pipx upgrade-all',
+    'pip --isolated --no-input install evil',
+    'pip -qqq install evil',
+    'pip -v -h install',
+]
+
+
+@pytest.mark.parametrize("command", MORE_HIDDEN)
+def test_more_forms_are_never_read_as_no_install(command, cwd):
+    """Every other part of shell syntax and every other program that can run an install, as far as the fixes were probed."""
+    assert parse_command(command, cwd), command
+
+
+def test_documented_limits_of_the_parser(cwd):
+    """Code the agent writes and builds it starts are not read (module docstring, README); a change here must be noticed."""
+    for command in ("python -c \"import pip; pip.main(['install'])\"", "python setup.py install", "python -m build", "ssh host pip install x"):
+        assert parse_command(command, cwd) == [], command
