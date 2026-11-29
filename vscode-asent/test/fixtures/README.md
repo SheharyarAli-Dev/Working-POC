@@ -16,6 +16,7 @@ hand-written or edited. To regenerate (from the repository root):
 | `doctor/doctor.json` | `asent doctor --json` | not ready: Docker is not installed on the machine that wrote it |
 | `init/init.json` | `asent init --json` | starter `.asent/` written |
 | `dashboard/dashboard.json` | the line `asent dashboard --json` prints | the server itself was not started |
+| `check/check-block.json` | `asent check --json` | BLOCK: `reqeusts==2.31.0` on line 2 is on the denylist (nothing downloaded) |
 
 The SATRA scenario's CAVR section is `verify: "changed"`: the head edits only `app/security.py`, so CAVR
 checks an edit of `requirements.txt` that asks for nothing and is VERIFIED (`NOTHING_TO_VERIFY`). The BLOCK in

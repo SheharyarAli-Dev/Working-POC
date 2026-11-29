@@ -16,6 +16,7 @@ extension does: `gate --json`, `init --json`, `doctor --json`, and the line `das
 | doctor         | `asent doctor --json` on this machine                       | -            |
 | init           | `asent init --json` on a fresh repository                   | -            |
 | dashboard      | the line `asent dashboard --json` prints (the server is not started) | -   |
+| check-block    | `asent check --json` in a clone whose requirements.txt adds `reqeusts==2.31.0` (denied) | - |
 
 CAVR's PyPI and OSV answers are the recorded real answers the gate tests use (real pypdf 6.19.0 wheel
 and registry response, `tests/test_cavr_support.py`), so these runs need no network. SATRA runs the
@@ -55,7 +56,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 import pytest  # noqa: E402  (MonkeyPatch, the same injection the gate tests use)
 
 from backend import cli  # noqa: E402
-from gate_support import DISABLED, GateRepo, cavr_files, config, recorded_pypi, run_cli  # noqa: E402
+from gate_support import DISABLED, GateRepo, cavr_files, config, git, recorded_pypi, run_cli  # noqa: E402
 
 DEFAULT_OUT = ROOT / "vscode-asent" / "test" / "fixtures"
 
@@ -159,6 +160,20 @@ def init(work, monkeypatch):
     code, result = _json_stdout(["init", "--json", "--repository", str(repo.root)])
     if code != 0:
         raise ScenarioError(f"init exited {code}: {result}")
+    return result
+
+
+def check_block(work, monkeypatch):
+    from backend.cavr import local_run
+    for name, value in (("store", None), ("deep", None), ("data_dir", str(work / "data"))):
+        monkeypatch.setitem(local_run.SETTINGS, name, value)  # nothing is written outside the scenario's folder
+    origin = GateRepo(work / "origin")
+    origin.commit(cavr_files(requirements="pypdf==6.21.4\n"), message="project with reviewed .asent/")
+    git(work, "clone", "-q", str(origin.root), str(work / "repo"))
+    (work / "repo" / "requirements.txt").write_text("pypdf==6.21.4\nreqeusts==2.31.0\n")
+    code, result = _json_stdout(["check", "--json", f"--repository={work / 'repo'}", "--", "requirements.txt"])
+    if code != 1 or result["status"] != "BLOCK":
+        raise ScenarioError(f"check exited {code}: {result}")
     return result
 
 
@@ -299,8 +314,8 @@ def neutral(value, work: Path, env=None):
 
 
 SCENARIOS = {"accept": accept, "cavr-block": cavr_block, "review": review, "sable-block": sable_block, "satra-block": satra_block,
-             "doctor": doctor, "init": init, "dashboard": dashboard}
-FOLDER = {"doctor": "doctor", "init": "init", "dashboard": "dashboard"}
+             "doctor": doctor, "init": init, "dashboard": dashboard, "check-block": check_block}
+FOLDER = {"doctor": "doctor", "init": "init", "dashboard": "dashboard", "check-block": "check"}
 
 
 def main(argv=None):

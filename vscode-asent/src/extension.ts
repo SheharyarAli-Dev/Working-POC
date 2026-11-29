@@ -5,8 +5,10 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as os from "os";
+import * as path from "path";
 import { runAsent, startDashboard, resolveAsent, AsentNotFound, AsentOutputError, AsentCancelled, Dashboard, RunResult } from "./cli";
-import { gateArgs, reportArgs, initArgs, doctorArgs, dashboardArgs, reportFile } from "./args";
+import { gateArgs, reportArgs, initArgs, doctorArgs, dashboardArgs, checkArgs, reportFile } from "./args";
+import { CheckScheduler, CheckReport, CHECK_DELAY_MS, isDependencyFile, readCheck, checkProblems, failureProblem, Problem } from "./check";
 import { fromJson, GateReport, ReportError, Decision } from "./report";
 import { readDoctor, doctorLines, notFoundLines, dockerMissing, DoctorError } from "./doctor";
 import { locate } from "./diagnostics";
@@ -16,6 +18,7 @@ import { notificationText, gateNotification, errorNotification } from "./notify"
 const LOCAL_DASHBOARD = /^http:\/\/127\.0\.0\.1:\d{1,5}\/$/;
 const GATE_TIMEOUT_MS = 30 * 60 * 1000;
 const SHORT_TIMEOUT_MS = 60 * 1000;
+const CHECK_TIMEOUT_MS = 300 * 1000; // asent check blocks itself after 270 s
 const NOT_RUN_FOR = new Set(["not assessed (disabled by base config)", "not applicable"]);
 
 /** Read-only view for the extension test; it exposes nothing the user could not already see. */
@@ -29,6 +32,8 @@ export interface AsentApi {
 let output: vscode.OutputChannel;
 let status: vscode.StatusBarItem;
 let problems: vscode.DiagnosticCollection;
+let cavrProblems: vscode.DiagnosticCollection; // the check on save; the gate report has its own collection
+let checking: vscode.StatusBarItem;
 let panel: ReportPanel;
 let last: { folder: string; report: GateReport } | null = null;
 let gateRunning = false;
@@ -44,6 +49,11 @@ export function activate(context: vscode.ExtensionContext): AsentApi {
   status.command = "asent.showReport";
   setStatus(null);
   status.show();
+  cavrProblems = vscode.languages.createDiagnosticCollection("asent-cavr");
+  checking = vscode.window.createStatusBarItem("asent.checking", vscode.StatusBarAlignment.Left, 99);
+  checking.name = "ASENT CAVR check";
+  checking.text = "$(sync~spin) ASENT: checking dependencies";
+  context.subscriptions.push(cavrProblems, checking, ...checkOnSave());
   context.subscriptions.push(output, problems, status, { dispose: () => panel.dispose() }, { dispose: stopDashboard },
     vscode.commands.registerCommand("asent.init", () => guarded(initProject)),
     vscode.commands.registerCommand("asent.gate", () => guarded(runGate)),
@@ -151,6 +161,56 @@ function reportError(e: unknown): void {
 function errorOf(result: RunResult): string | null {
   const json = result.json as Record<string, unknown> | null;
   return json && typeof json === "object" && typeof json.error === "string" ? json.error : null;
+}
+
+// --- CAVR's check of a saved dependency file -----------------------------------------------------
+
+/** Saving a dependency file in a trusted folder runs `asent check` on it in the background; nothing waits for it. */
+function checkOnSave(): vscode.Disposable[] {
+  const scheduler = new CheckScheduler<CheckReport>({
+    delayMs: CHECK_DELAY_MS,
+    run: async (file, signal) => {
+      const folder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file));
+      if (!folder || !vscode.workspace.isTrusted) throw new Error("the folder is not open or not trusted");
+      const cwd = folder.uri.fsPath;
+      const result = await runAsent(asentCommand(folder), checkArgs(cwd, path.relative(cwd, file)), { cwd, timeoutMs: CHECK_TIMEOUT_MS, signal });
+      return readCheck(result.json);
+    },
+    result: (file, report) => {
+      const found = checkProblems(report);
+      setCavrProblems(file, found);
+      show([`asent check ${file}: ${report.status}`, ...found.map((p) => `  line ${p.line + 1}: ${p.message}`)]);
+    },
+    failure: (file, e) => {
+      const problem = failureProblem(e);
+      setCavrProblems(file, [problem]);
+      show([`asent check ${file}: ${problem.message}`]);
+    },
+    busy: (running) => { if (running) checking.show(); else checking.hide(); },
+  });
+  return [
+    { dispose: () => scheduler.dispose() },
+    vscode.workspace.onDidSaveTextDocument((document) => {
+      const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+      if (!vscode.workspace.isTrusted || !folder || document.uri.scheme !== "file") return;
+      if (isDependencyFile(path.relative(folder.uri.fsPath, document.uri.fsPath))) scheduler.saved(document.uri.fsPath);
+    }),
+    vscode.workspace.onDidDeleteFiles((event) => {
+      for (const uri of event.files) {
+        scheduler.forget(uri.fsPath);
+        cavrProblems.delete(uri);
+      }
+    }),
+  ];
+}
+
+function setCavrProblems(file: string, found: Problem[]): void {
+  cavrProblems.set(vscode.Uri.file(file), found.map((p) => {
+    const d = new vscode.Diagnostic(new vscode.Range(p.line, 0, p.line, Number.MAX_SAFE_INTEGER), p.message,
+      p.severity === "error" ? vscode.DiagnosticSeverity.Error : vscode.DiagnosticSeverity.Warning);
+    d.source = "ASENT CAVR";
+    return d;
+  }));
 }
 
 // --- report: status bar, Problems, panel -------------------------------------------------------

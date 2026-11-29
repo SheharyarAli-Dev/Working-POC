@@ -84,6 +84,12 @@ switch (argv[0]) {
     process.exit(0);
     break;
   }
+  case "check": {
+    const result = fixture("check", "check-block.json");
+    const finish = () => { print(result); process.exit(result.exit_code); };
+    if (mode === "slow-check") setTimeout(finish, 4000); else finish();
+    break;
+  }
   case "dashboard": {
     if (mode === "dashboard-busy") {
       print({ error: "port 8000 on 127.0.0.1 is already in use (another dashboard?); choose one with --port" });

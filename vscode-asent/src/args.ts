@@ -29,6 +29,11 @@ export function doctorArgs(): string[] {
   return ["doctor", "--json"];
 }
 
+// `asent check` of one file, given relative to the folder and after `--`, so a file name can never be an option.
+export function checkArgs(folder: string, relative: string): string[] {
+  return ["check", "--json", `--repository=${folder}`, "--", relative];
+}
+
 export function dashboardArgs(): string[] {
   return ["dashboard", "--json"];
 }

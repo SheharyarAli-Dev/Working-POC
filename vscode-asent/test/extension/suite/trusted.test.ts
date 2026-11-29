@@ -51,6 +51,68 @@ describe("ASENT extension (trusted folder)", () => {
     assert.ok(fs.existsSync(path.join(FOLDER, "asent-report.json")), "the stub wrote the report like asent does");
   });
 
+  it("saving requirements.txt: one asent check in the background, its result in Problems next to the gate's", async () => {
+    stub({ gate: "cavr-block.json" });
+    const before = callsOf("check").length;
+    const document = await vscode.workspace.openTextDocument(requirements);
+    for (const text of ["# a\n", "# b\n", "# c\n"]) { // three saves in a row: one check
+      const edit = new vscode.WorkspaceEdit();
+      edit.insert(document.uri, new vscode.Position(document.lineCount, 0), text);
+      await vscode.workspace.applyEdit(edit);
+      const started = Date.now();
+      assert.strictEqual(await document.save(), true);
+      assert.ok(Date.now() - started < 1400, "the save did not wait for a check");
+    }
+    const cavr = () => vscode.languages.getDiagnostics(requirements).filter((d) => d.source === "ASENT CAVR");
+    await until("the check's Problems entry", () => cavr().length === 1);
+    assert.strictEqual(callsOf("check").length, before + 1);
+    const call = callsOf("check").at(-1)!;
+    assert.deepStrictEqual(call.argv, ["check", "--json", `--repository=${FOLDER}`, "--", "requirements.txt"]);
+    assert.strictEqual(cavr()[0].range.start.line, 1);
+    assert.strictEqual(cavr()[0].severity, vscode.DiagnosticSeverity.Error);
+    assert.match(cavr()[0].message, /^CAVR BLOCK DENYLIST: reqeusts==2\.31\.0: reqeusts is on the project denylist/);
+    assert.strictEqual(vscode.languages.getDiagnostics(requirements).filter((d) => d.source === "ASENT").length, 1, "the gate's entry is kept");
+  });
+
+  it("a check that prints no report is a warning in Problems, not silence", async () => {
+    stub({ mode: "stderr-crash" });
+    const document = await vscode.workspace.openTextDocument(requirements);
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(document.uri, new vscode.Position(0, 0), "# d\n");
+    await vscode.workspace.applyEdit(edit);
+    await document.save();
+    const cavr = () => vscode.languages.getDiagnostics(requirements).filter((d) => d.source === "ASENT CAVR");
+    await until("the failure entry", () => cavr()[0]?.message.startsWith("CAVR UNRESOLVED: the check could not run") === true);
+    assert.strictEqual(cavr()[0].severity, vscode.DiagnosticSeverity.Warning);
+  });
+
+  it("a newer save stops the running check, and other files start none", async () => {
+    stub({ mode: "slow-check" });
+    const document = await vscode.workspace.openTextDocument(requirements);
+    const save = async (text: string) => {
+      const edit = new vscode.WorkspaceEdit();
+      edit.insert(document.uri, new vscode.Position(0, 0), text);
+      await vscode.workspace.applyEdit(edit);
+      await document.save();
+    };
+    const before = callsOf("check").length;
+    await save("# e\n");
+    await until("the slow check started", () => callsOf("check").length === before + 1);
+    stub({});
+    await save("# f\n");
+    await until("the newer check's entry", () => callsOf("check").length === before + 2 &&
+      vscode.languages.getDiagnostics(requirements).some((d) => d.source === "ASENT CAVR" && d.message.startsWith("CAVR BLOCK")));
+    const other = vscode.Uri.file(path.join(FOLDER, "notes.txt"));
+    await vscode.workspace.fs.writeFile(other, Buffer.from("x"));
+    const notes = await vscode.workspace.openTextDocument(other);
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(other, new vscode.Position(0, 0), "y");
+    await vscode.workspace.applyEdit(edit);
+    await notes.save();
+    await new Promise((r) => setTimeout(r, 2500));
+    assert.strictEqual(callsOf("check").length, before + 2);
+  });
+
   it("a second Run gate while one is running does not start another", async () => {
     stub({ gate: "review.json", mode: "slow-gate" });
     const before = callsOf("gate").length;
@@ -61,7 +123,8 @@ describe("ASENT extension (trusted folder)", () => {
     await first;
     assert.strictEqual(callsOf("gate").length, before + 1);
     assert.strictEqual((await api()).state().decision, "REVIEW");
-    assert.deepStrictEqual(vscode.languages.getDiagnostics(requirements), [], "REVIEW report has no findings: old entries cleared");
+    const gateEntries = vscode.languages.getDiagnostics(requirements).filter((d) => d.source === "ASENT");
+    assert.deepStrictEqual(gateEntries, [], "REVIEW report has no findings: old entries cleared (the check's own entries stay)");
   });
 
   it("the base branch setting becomes --base=<value>", async () => {
