@@ -54,6 +54,9 @@ REWRITE_TOOLS = {"Bash", "Monitor"}
 # In front of the rewritten pip: `--isolated` still reads the global and the environment's pip.conf, where `[install]
 # requirement` would add a package that was not verified. `env` works behind every wrapper (sudo, timeout, exec, ...).
 NO_PIP_CONFIG = f"env PIP_CONFIG_FILE={os.devnull}"
+# First line of the plan file (a comment for pip): the request the plan was made for, as a JSON list of pip arguments.
+# A claim, never trusted: the venv guard verifies that request again and compares the plan it gets (venv_guard.answer).
+REQUEST_PREFIX = "# asent-request: "
 HEADER = "ASENT CAVR blocked this command (fail-closed); nothing was installed."
 
 # pip install options that are carried into the hash-pinned install: they change where or how verbosely the
@@ -169,7 +172,7 @@ def _rewrite(command, rows, run) -> dict:
         if problem or option_problem:
             why[index] = problem or option_problem
             continue
-        path = _write_plan(run.data_root, lines)
+        path = _write_plan(run.data_root, [REQUEST_PREFIX + json.dumps(install.pip_argv[1:]), *lines])
         files.append(str(path))
         count += len(lines)
         arguments = [*pip_shim.PIP_INSTALL_OPTIONS, *options, "-r", str(path)]

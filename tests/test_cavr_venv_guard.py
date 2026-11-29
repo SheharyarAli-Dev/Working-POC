@@ -6,6 +6,7 @@ section) the answer of the real check, so that the guard installs exactly the ve
 from __future__ import annotations
 
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import venv as venv_module
 from pathlib import Path
@@ -21,7 +23,7 @@ from pathlib import Path
 import pytest
 
 from backend import cli
-from backend.cavr import pip_shim, venv_guard
+from backend.cavr import agent_hook, agent_hook_install, pip_shim, venv_guard
 from backend.cavr.venv_guard import MODULE, PTH, GuardError, answer, install, uninstall
 from gate_support import cavr_files, git
 from test_cavr_agent_hook import BASE, LocalIndex, installed, pip_env
@@ -458,7 +460,8 @@ def test_verified_gives_the_pinned_pip_arguments(world):
     assert reply["argv"][1:1 + len(pip_shim.PIP_INSTALL_OPTIONS)] == list(pip_shim.PIP_INSTALL_OPTIONS)
     assert "--user" in reply["argv"] and "VERIFIED" in reply["message"]
     plan = Path(reply["argv"][reply["argv"].index("-r") + 1])
-    assert plan.read_text() == f"pypdf=={PIN_VERSION} --hash=sha256:{PIN_SHA256}\n"
+    assert plan.read_text() == (f'# asent-request: ["install", "--user", "pypdf=={PIN_VERSION}"]\n'
+                                f"pypdf=={PIN_VERSION} --hash=sha256:{PIN_SHA256}\n")
 
 
 @pytest.mark.parametrize("argv, words", [(["install", "left-pad==1.0"], "BLOCK (gate / NOT_ON_ALLOWLIST)"),
@@ -568,6 +571,194 @@ def test_a_guarded_install_takes_the_verified_files_only(world, guarded, tmp_pat
         assert not any(newer.name in path for path in index.requests)
     finally:
         index.close()
+
+
+# --- the Claude Code hook and the guard in one project ---------------------------------------------------------------
+
+class Both:
+    """The installed hook script and the installed guard in one real venv. `asent` on PATH forwards every call to this
+    process, which answers it with the real hook or guard code (`world`'s recorded PyPI and OSV); nothing is canned."""
+
+    def __init__(self, world, project):
+        self.world, self.project, self.calls = world, project, []
+        both = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                call = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                body = json.dumps(both.serve(*call)).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        client = project.tools / "client.py"
+        client.write_text("import json, sys, urllib.request\n"
+                          "call = json.dumps([sys.argv[1:], sys.stdin.read()]).encode()\n"
+                          "open_ = urllib.request.build_opener(urllib.request.ProxyHandler({})).open\n"
+                          f"code, out, err = json.load(open_('http://127.0.0.1:{self.server.server_port}/', call))\n"
+                          "sys.stdout.write(out); sys.stderr.write(err); sys.exit(code)\n")
+        asent = project.tools / "asent"
+        asent.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I {shlex.quote(str(client))} "$@"\n')
+        asent.chmod(0o755)
+        agent_hook_install.install(project.root)
+        install(project.root)
+
+    def serve(self, argv, text):
+        out, err = io.StringIO(), io.StringIO()
+        self.calls.append(" ".join(argv))
+        if argv == ["guard", "check"]:
+            code = venv_guard.check(io.StringIO(text), out, self.world.settings)
+        else:
+            assert argv == ["hook", "claude-code"]
+            code = agent_hook.main(io.StringIO(text), out, err, environ={}, settings=self.world.settings)
+        return code, out.getvalue(), err.getvalue()
+
+    def shell(self, command, stdin=None):
+        path = f"{self.project.bin}:{self.project.tools}:/usr/bin:/bin"  # the venv is activated
+        return subprocess.run(["bash", "-c", command], cwd=self.project.root, input=stdin, capture_output=True, text=True, timeout=120,
+                              env=self.project.env(PATH=path, CLAUDE_PROJECT_DIR=str(self.project.root)))
+
+    def hook(self, command):
+        """The command Claude Code runs after the project's hook (as .claude/settings.json starts it) rewrote `command`."""
+        settings = json.loads((self.project.root / ".claude" / "settings.json").read_text())
+        (group,) = settings["hooks"]["PreToolUse"]
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(self.project.root), "tool_input": {"command": command}}
+        done = self.shell(group["hooks"][0]["command"], json.dumps(payload))
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+
+
+@pytest.fixture
+def both(world, project, tmp_path, monkeypatch):
+    helper = world.add("helper", "2.0")
+    top = world.add("top", "1.0", files={"top/__init__.py": "import helper\n\n\ndef run():\n    return helper.VALUE\n"},
+                    requires=["helper>=2"])
+    world.write("app/uses_top.py", "import top\n\ntop.run()\n")
+    index, both = LocalIndex(), Both(world, project)
+    for name, wheel in (("top", top), ("helper", helper), ("helper", build_wheel(tmp_path / "unverified", "helper", "3.0")),
+                        ("evil", build_wheel(tmp_path / "unverified", "evil", "1.0"))):
+        index.serve(name, wheel)
+    options = list(pip_shim.PIP_INSTALL_OPTIONS)
+    options[options.index("--index-url") + 1] = index.url
+    monkeypatch.setattr(pip_shim, "PIP_INSTALL_OPTIONS", tuple(options))
+    both.index, both.evil = index, hashlib.sha256((tmp_path / "unverified" / "evil-1.0-py3-none-any.whl").read_bytes()).hexdigest()
+    yield both
+    index.close()
+    both.server.shutdown()
+
+
+@pytest.mark.parametrize("command", ["pip install --no-cache-dir top==1.0", "python -m pip install --no-cache-dir --upgrade top==1.0",
+                                     "pip install --no-cache-dir -r requirements.txt", "cd app && pip3 install --no-cache-dir -q top==1.0"])
+def test_the_hook_s_verified_install_passes_the_guard(both, command):
+    (both.project.root / "app").mkdir()
+    (both.project.root / "requirements.txt").write_text("top==1.0\n")
+    before = installed(both.project.site)
+    done = both.shell(both.hook(command))
+    assert done.returncode == 0, done.stderr
+    assert installed(both.project.site) - before == {"top-1.0.dist-info", "helper-2.0.dist-info"}
+    assert both.calls == ["hook claude-code", "guard check"]
+    assert not any("helper-3.0" in path or "evil" in path for path in both.index.requests)
+
+
+def plan_path(command):
+    words = shlex.split(command)
+    return Path(words[words.index("-r") + 1])
+
+
+def edit(change):
+    def modified(command, both):
+        path = plan_path(command)
+        path.write_text(change(path.read_text(), both))
+        return command
+    return modified
+
+
+def moved(change):
+    """A file of the agent's own, under the name its content would have in the hook's folder or elsewhere."""
+    def modified(command, both, folder=None):
+        path = plan_path(command)
+        text = change(path.read_text(), both)
+        new = (folder or path.parent) / f"verified-{hashlib.sha256(text.encode()).hexdigest()[:16]}.txt"
+        new.write_text(text)
+        return command.replace(str(path), str(new))
+    return modified
+
+
+def evil_line(text, both):
+    return text + f"evil==1.0 --hash=sha256:{both.evil}\n"
+
+
+MODIFIED = {
+    "a package is added": lambda c, both: c + " evil==1.0",
+    "a second file": lambda c, both: c + " -r requirements.txt",
+    "a second file before": lambda c, both: c.replace(" -r ", " -r requirements.txt -r "),
+    "an option at the end": lambda c, both: c + " --no-index",
+    "a carried option is added": lambda c, both: c.replace(" -r ", " --target elsewhere -r "),
+    "a carried option is dropped": lambda c, both: c.replace(" --no-cache-dir", ""),
+    "another index": lambda c, both: c.replace("--index-url http://", "--index-url http://localhost@"),
+    "an extra index": lambda c, both: c.replace("--require-hashes", f"--require-hashes --extra-index-url {both.index.url}"),
+    "no --require-hashes": lambda c, both: c.replace(" --require-hashes", ""),
+    "no --no-deps": lambda c, both: c.replace(" --no-deps", ""),
+    "no --isolated": lambda c, both: c.replace(" --isolated", ""),
+    "no --only-binary": lambda c, both: c.replace(" --only-binary :all:", ""),
+    "options in another order": lambda c, both: c.replace("--require-hashes --no-deps", "--no-deps --require-hashes"),
+    "--requirement=": lambda c, both: c.replace(" -r ", " --requirement="),
+    "no file": lambda c, both: c[:c.index(" -r ")],
+    "a missing file": lambda c, both: c + ".missing",
+    "a relative file": lambda c, both: c.replace(str(plan_path(c)), os.path.relpath(plan_path(c), both.project.root)),
+    "a device": lambda c, both: c.replace(str(plan_path(c)), "/dev/zero"),
+    "a copy elsewhere": lambda c, both: moved(lambda text, _: text)(c, both, both.project.root),
+    "file: a line is added": edit(evil_line),
+    "file: a line is dropped": edit(lambda text, both: "".join(text.splitlines(True)[:-1])),
+    "file: another hash": edit(lambda text, both: text[:-65] + "0" * 64 + "\n"),
+    "file: another version": edit(lambda text, both: text.replace("helper==2.0", "helper==3.0")),
+    "file: an option line": edit(lambda text, both: text + f"--extra-index-url {both.index.url}\n"),
+    "file: a comment is added": edit(lambda text, both: text + "# x\n"),
+    "file: no request": edit(lambda text, both: text.partition("\n")[2]),
+    "file: a malformed request": edit(lambda text, both: text.replace('["install"', '[["install"')),
+    "file: a deeply nested request": edit(lambda text, both: "# asent-request: " + "[" * 100_000 + "\n" + text),
+    "file: empty": edit(lambda text, both: ""),
+    "own file: a line is added": moved(evil_line),
+    "own file: a request that installs nothing": moved(lambda text, both: text.replace('["install"', '["list"')),
+    "own file: the request is what it installs": moved(lambda text, both: f'# asent-request: ["install", "evil==1.0"]\nevil==1.0 --hash=sha256:{both.evil}\n'),
+    "own file: the request is the pinned form itself": moved(
+        lambda text, both: "# asent-request: " + json.dumps(["install", *pip_shim.PIP_INSTALL_OPTIONS, "-r", "x.txt"]) + "\n" + text),
+}
+
+
+@pytest.mark.parametrize("name", MODIFIED)
+def test_a_modified_pinned_install_is_blocked(both, name):
+    (both.project.root / "requirements.txt").write_text(f"evil==1.0 --hash=sha256:{both.evil}\n")
+    pinned = both.hook("pip install --no-cache-dir top==1.0")
+    before = installed(both.project.site)
+    original = plan_path(pinned).read_text()
+    changed = MODIFIED[name](pinned, both)
+    assert changed != pinned or plan_path(pinned).read_text() != original
+    done = both.shell(changed)
+    assert done.returncode == 2 and "ASENT CAVR blocked this command" in done.stderr, done.stderr
+    assert installed(both.project.site) == before and not (both.project.root / "elsewhere").exists()
+    assert both.index.requests == [] and both.calls == ["hook claude-code", "guard check"]
+
+
+def test_the_pinned_form_is_verified_again_not_believed(both):
+    """The same command is blocked once the policy no longer allows it."""
+    pinned = both.hook("pip install --no-cache-dir top==1.0")
+    policy = both.world.policy
+    both.world.policy = {**policy, "approved_requirements": [line for line in policy["approved_requirements"] if line != "top==1.0"]}
+    done = both.shell(pinned)
+    assert done.returncode == 2 and "NOT_ON_ALLOWLIST" in done.stderr and both.index.requests == []
+
+
+def test_no_environment_variable_skips_the_guard_for_a_pinned_install(both):
+    pinned = both.hook("pip install --no-cache-dir top==1.0")
+    for name in ("ASENT_VERIFIED", "ASENT_APPROVED", "ASENT_GUARD", "ASENT_HOOK", "ASENT_SKIP", "CAVR_VERIFIED", "CLAUDECODE"):
+        assert both.shell(f"export {name}=1; {pinned} evil==1.0").returncode == 2
+    assert both.index.requests == [] and both.calls.count("guard check") == 7
 
 
 def test_a_pip_conf_in_the_venv_cannot_add_a_package(guarded, tmp_path):
