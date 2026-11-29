@@ -1,6 +1,8 @@
 """ASENT command line.
 
-Local commands (no server): `init` writes a starter .asent/ for a project; `gate` decides one change
+Local commands (no server): `init` writes a starter .asent/ for a project (and the Claude Code hook, see
+`hook`); `hook claude-code` answers one Claude Code PreToolUse call (backend/cavr/agent_hook.py) and
+`hook install|uninstall claude-code` writes or removes it in .claude/; `gate` decides one change
 (base -> head) of a git repository and exits 0 ACCEPT, 1 BLOCK, 2 REVIEW. With no arguments `gate`
 gates the current repository: its top level, head HEAD, base its default branch (gate/defaults.py).
 Every local command takes --json and then prints exactly one JSON document on stdout (for editors).
@@ -18,7 +20,7 @@ import httpx
 from backend.config import VERSION
 from backend.integrations.research_loader import load as load_research
 
-LOCAL_COMMANDS=('init','gate','report','doctor','dashboard')
+LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook')
 
 def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
@@ -30,10 +32,51 @@ def init_command(args):
         if args.json:emit_json({'error':str(e)})
         else:print(str(e),file=sys.stderr)
         return 2
-    if args.json:emit_json({**report,'starter':True});return 0
+    hook,hook_error=None,None
+    if not args.no_agent_hook:  # the Claude Code hook, committed with .asent/ so every clone is checked
+        from backend.cavr.agent_hook_install import HookInstallError,install
+        try:hook=install(Path(args.repository))
+        except HookInstallError as e:hook_error=str(e)
+    if args.json:
+        emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook})
+        return 2 if hook_error else 0
     for name in report['files']:print(name)
     if report['not_copied']:print('Not approved (not an exact pin): '+', '.join(report['not_copied']))
     print('Starter written. Review every file in .asent/, then remove "_starter" from .asent/config.json; until then every gate decision is REVIEW.')
+    if hook_error:
+        print(f'.asent/ was written, but the Claude Code hook was not installed: {hook_error} '
+              'Fix that, then run `asent hook install claude-code`.',file=sys.stderr)
+        return 2
+    if hook:print_hook(hook,'install')
+    return 0
+
+def print_hook(result,action):
+    if result['diff']:print(result['diff'],end='' if result['diff'].endswith('\n') else '\n')
+    print('.claude/settings.json: '+('changed' if result['settings_changed'] else 'unchanged')+
+          (' (dry run: nothing written)' if result.get('dry_run') else ''))
+    words={'write':'written','remove':'removed','unchanged':'unchanged','absent':'not there',
+           'kept-modified':'kept (it was modified; remove it yourself)'}
+    print('.claude/hooks/asent-check.sh: '+words.get(result['script_change'],result['script_change']))
+    if action=='install':
+        print('Claude Code hook: package installs the agent runs are checked by CAVR (fail-closed). Commit .claude/ '
+              'with .asent/ so every clone is checked; installs stay blocked until .asent/ is reviewed and on the '
+              'base branch.')
+
+def hook_command(args):
+    if args.hook_action=='claude-code':
+        from backend.cavr import agent_hook
+        return agent_hook.main(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout,sys.stderr)
+    from backend.cavr.agent_hook_install import HookInstallError,install,uninstall
+    from backend.gate.defaults import top_level
+    repository=Path(args.repository) if args.repository else (top_level(Path.cwd()) or Path.cwd())
+    try:result=(install if args.hook_action=='install' else uninstall)(repository,dry_run=args.dry_run)
+    except HookInstallError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    result['dry_run']=args.dry_run
+    if args.json:emit_json(result)
+    else:print_hook(result,args.hook_action)
     return 0
 
 def gate_command(args):
@@ -97,7 +140,7 @@ def dashboard_command(args):
     return 0
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(prog='asent',description='ASENT assurance gate. Local: init, gate, report, doctor, dashboard. Server commands need scripts/start.sh (or asent dashboard) first.')
+    parser=argparse.ArgumentParser(prog='asent',description='ASENT assurance gate. Local: init, gate, report, doctor, dashboard, hook. Server commands need scripts/start.sh (or asent dashboard) first.')
     parser.add_argument('--url',default=os.environ.get('ASENT_URL','http://127.0.0.1:8000'))
     parser.add_argument('--version',action='store_true',help='print the ASENT version and exit')
     parser.add_argument('--json',dest='json_top',action='store_true',help='with --version: print it as JSON')
@@ -118,7 +161,16 @@ def main(argv=None):
     p=sub.add_parser('dashboard',parents=[json_flag],help='start the dashboard on 127.0.0.1 (this machine only)')
     p.add_argument('--port',type=dashboard_port,default=8000,help='port on 127.0.0.1 (default 8000)')
     sub.add_parser('capabilities')
-    p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed)');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
+    p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed) and the Claude Code hook');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
+    p.add_argument('--no-agent-hook',action='store_true',help='do not write the Claude Code hook into .claude/')
+    p=sub.add_parser('hook',help='the Claude Code hook: `hook claude-code` (run by Claude Code), `hook install claude-code`, `hook uninstall`')
+    hooks=p.add_subparsers(dest='hook_action',required=True)
+    hooks.add_parser('claude-code',help='answer one PreToolUse call read on stdin: exit 0 allow, 2 block (reason on stderr)')
+    for name in ('install','uninstall'):
+        q=hooks.add_parser(name,parents=[json_flag],help=f'{name} the hook in .claude/settings.json and .claude/hooks/')
+        q.add_argument('agent',choices=['claude-code'],**({'nargs':'?','default':'claude-code'} if name=='uninstall' else {}))
+        q.add_argument('--repository',help='project top level (default: the git repository containing the current folder)')
+        q.add_argument('--dry-run',action='store_true',help='show the diff, write nothing')
     p=sub.add_parser('gate',parents=[json_flag],help='decide base..head of a git repository without a server; exit 0 ACCEPT, 1 BLOCK, 2 REVIEW')
     p.add_argument('--repository',help='git repository top level (default: the repository containing the current folder)')
     p.add_argument('--base',help="base commit (default: origin/HEAD, else branch main, else master; none -> REVIEW)")
@@ -136,6 +188,7 @@ def main(argv=None):
     if args.action=='gate':return gate_command(args)
     if args.action=='doctor':return doctor_command(args)
     if args.action=='dashboard':return dashboard_command(args)
+    if args.action=='hook':return hook_command(args)
     if args.action=='report' and (args.run is None or args.legacy_run is not None):return report_command(args)
     with httpx.Client(base_url=args.url,timeout=180,trust_env=False) as client:
         def call(method,path,body=None):

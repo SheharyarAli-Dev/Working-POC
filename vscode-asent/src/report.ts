@@ -14,7 +14,7 @@ const MODULES = [
   { key: "SATRA", title: "SATRA-RV" },
   { key: "SABLE", title: "SABLE" },
 ] as const;
-const MAX_EVIDENCE = 12;
+const MAX_EVIDENCE = 30; // per module card; a package can have verdict, reason, deep and repair lines
 
 export interface ModuleCard {
   key: "CAVR" | "SATRA" | "SABLE";
@@ -130,14 +130,20 @@ export function fromJson(value: unknown): GateReport {
 // --- key evidence per module: field names as the modules write them ------------------------------
 
 const EVIDENCE: Record<ModuleCard["key"], (d: Obj) => string[]> = {
-  // backend/cavr/gate_adapter.py: details.pipeline[] = one entry per requirements file, with packages[]
+  // backend/cavr/gate_adapter.py: details.pipeline[] = one entry per requirements file, with packages[].
+  // Per package: the verdict, its reason (when not VERIFIED), the deep line with its cause (or why the deep stage
+  // did not run for an escalated package), and the repair proposal. Only fields the report already holds.
   CAVR(d) {
     const out: string[] = [];
+    const stage = isObj(d.deep_stage) ? d.deep_stage : null;
     for (const entry of objs(d.pipeline)) {
       out.push(`${str(entry.file) ?? "?"}: ${str(entry.status) ?? "?"} ${str(entry.rule) ?? ""}: ${str(entry.reason) ?? ""}`);
       for (const pkg of objs(entry.packages)) {
         const sha = str(pkg.sha256);
         out.push(`${str(pkg.name) ?? "?"}==${str(pkg.version) ?? "?"}: ${str(pkg.status) ?? "?"}` + (sha ? `, sha256 ${sha.slice(0, 12)}` : ""));
+        if (pkg.status !== "VERIFIED" && str(pkg.reason)) out.push(`reason: ${str(pkg.reason)}`);
+        if (isObj(pkg.deep)) out.push(deepLine(pkg, pkg.deep));
+        else if (str(pkg.escalation)) out.push(`deep: not run (${str(stage?.reason) ?? str(pkg.escalation)})`);
         if (isObj(pkg.repair)) out.push(repairLine(pkg.repair));
       }
     }
@@ -180,6 +186,52 @@ const EVIDENCE: Record<ModuleCard["key"], (d: Obj) => string[]> = {
     return out;
   },
 };
+
+// The same text as `asent report` (backend/commands/report.py: cavr_deep), without its "CAVR " prefix: the deep
+// verdict, then the first key event and its cause from the causal graph ("caused by CI=true"), or for VERIFIED the
+// runs, or for UNRESOLVED the first sink not exercised / residual condition / unevaluable guard.
+export function deepLine(pkg: Obj, deep: Obj): string {
+  let line = `deep: ${py(pkg.name)}==${py(pkg.version)} ${py(deep.status)} ${py(deep.rule)}`;
+  const key = list(deep.key_events)[0];
+  if (isObj(key)) {
+    const address = isObj(key.address) ? key.address : {};
+    const target = truthy(key.path) ? key.path
+      : truthy(address.host) ? `${py(address.host)}:${py(address.port)}`
+      : truthy(address.path) ? address.path : list(key.argv).slice(0, 3).map(py).join(" ");
+    line += ` - ${py(truthy(key.capability) ? key.capability : key.rule)} ${py(key.syscall)} ${py(target)} = ${truthy(key.ok) ? "ok" : py(key.errno)}`;
+    const cause = isObj(deep.causal) ? deep.causal.cause : null;
+    if (truthy(cause)) line += ` ${py(cause)}`;
+  } else if (deep.status === "VERIFIED") {
+    const runs = objs(deep.runs);
+    const counter = runs.filter((r) => r.kind === "counterfactual").length;
+    const driven = list(isObj(deep.drives) ? deep.drives.driven : null).length;
+    line += ` (${runs.length} run(s): canary-only + ${counter} counterfactual, ${driven} call site(s) driven; nothing outside the contract)`;
+  } else {
+    const missed = objs(deep.escalation_reasons).find((r) => !truthy(r.exercised));
+    const residual = objs(isObj(deep.residual) ? deep.residual.entries : null)[0];
+    const guard = objs(deep.unexplored_guards)[0];
+    if (missed) line += ` - not exercised: ${py(missed.file)}:${py(missed.line)} ${py(missed.sink)} (${py(missed.placement)})`;
+    else if (residual) line += ` - ${py(residual.file)}:${py(residual.line)} \`${py(residual.predicate)}\`: ${py(residual.outcome)}`;
+    else if (guard) {
+      line += ` - unevaluable guard ${py(guard.file)}:${py(guard.line)} \`${py(guard.predicate)}\` gates ` +
+        `${list(guard.capabilities).map(py).join(", ")} (${py(guard.risk)} risk), no run showed it`;
+    }
+  }
+  return line;
+}
+
+// Python's truthiness and str(), so the line is the one `asent report` prints for the same values.
+function truthy(v: unknown): boolean {
+  if (Array.isArray(v)) return v.length > 0;
+  if (isObj(v)) return Object.keys(v).length > 0;
+  return Boolean(v);
+}
+function py(v: unknown): string {
+  if (v === null || v === undefined) return "None";
+  if (v === true) return "True";
+  if (v === false) return "False";
+  return typeof v === "string" ? v : typeof v === "number" ? String(v) : JSON.stringify(v);
+}
 
 // backend/cavr/repair_proposal.py: a proposal for a person to approve; CAVR never applies it.
 function repairLine(repair: Obj): string {

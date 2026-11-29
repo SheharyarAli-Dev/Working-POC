@@ -51,16 +51,22 @@ def resolve_commit(repository,ref):
     try:return _git_raw(root,'rev-parse','--verify','--quiet','--end-of-options',ref+'^{commit}').decode().strip()
     except RuntimeError:raise ValueError(f'unknown commit: {ref!r} (a shallow clone may not contain it)') from None
 
-def export_commit(repository,sha,dest):
+def export_commit(repository,sha,dest,paths=None):
     """Write the exact blobs of commit `sha` into the new directory `dest` and return it.
 
     Read with `ls-tree` and `cat-file`, not `archive` or `checkout`: the repository's own attributes
     (`export-ignore`, `export-subst`, eol, filters) cannot hide or rewrite a file, and no hook runs.
     Symlinks, submodules, unsafe paths and over-budget trees raise ValueError (the gate: REVIEW).
+    `paths` (top-level-relative, e.g. ['.asent']) limits the export to those files and directories;
+    None exports the whole commit. The same checks apply to what is exported.
     """
     dest=Path(dest)
     if dest.exists() and (not dest.is_dir() or any(dest.iterdir())):raise ValueError(f'export destination is not a new directory: {dest}')
-    listing=_git_raw(repository,'ls-tree','-r','-l','-z','--full-tree',sha)
+    if paths is not None and (not paths or not all(isinstance(p,str) and p and not p.startswith(('-','/')) and ':' not in p
+                                                    and '..' not in PurePosixPath(p).parts for p in paths)):
+        raise ValueError(f'unsupported export paths: {paths!r}')
+    pathspec=[] if paths is None else ['--',*paths]
+    listing=_git_raw(repository,'ls-tree','-r','-l','-z','--full-tree',sha,*pathspec)
     entries=[];total=0
     for item in listing.split(b'\0'):
         if not item:continue
