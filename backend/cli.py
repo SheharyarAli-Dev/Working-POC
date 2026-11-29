@@ -2,7 +2,8 @@
 
 Local commands (no server): `init` writes a starter .asent/ for a project (and the Claude Code hook, see
 `hook`); `hook claude-code` answers one Claude Code PreToolUse call (backend/cavr/agent_hook.py) and
-`hook install|uninstall claude-code` writes or removes it in .claude/; `gate` decides one change
+`hook install|uninstall claude-code` writes or removes it in .claude/; `check` verifies changed dependency
+files (backend/cavr/local_check.py) and exits 0 VERIFIED, 1 REJECTED or BLOCK, 2 UNRESOLVED; `gate` decides one change
 (base -> head) of a git repository and exits 0 ACCEPT, 1 BLOCK, 2 REVIEW. With no arguments `gate`
 gates the current repository: its top level, head HEAD, base its default branch (gate/defaults.py).
 Every local command takes --json and then prints exactly one JSON document on stdout (for editors).
@@ -20,7 +21,7 @@ import httpx
 from backend.config import VERSION
 from backend.integrations.research_loader import load as load_research
 
-LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook')
+LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check')
 
 def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
@@ -119,6 +120,13 @@ def report_command(args):
     else:print(local_report.render(report,path),end='')
     return 0
 
+def check_command(args):
+    from backend.cavr.local_check import check,render
+    report=check(Path(args.repository) if args.repository else Path.cwd(),args.files or None,staged=args.staged)
+    if args.json:emit_json(report)
+    else:print(render(report),end='')
+    return report['exit_code']
+
 def dashboard_port(text):
     from backend.commands.dashboard import port_type
     return port_type(text)
@@ -140,7 +148,7 @@ def dashboard_command(args):
     return 0
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(prog='asent',description='ASENT assurance gate. Local: init, gate, report, doctor, dashboard, hook. Server commands need scripts/start.sh (or asent dashboard) first.')
+    parser=argparse.ArgumentParser(prog='asent',description='ASENT assurance gate. Local: init, gate, report, doctor, dashboard, hook, check. Server commands need scripts/start.sh (or asent dashboard) first.')
     parser.add_argument('--url',default=os.environ.get('ASENT_URL','http://127.0.0.1:8000'))
     parser.add_argument('--version',action='store_true',help='print the ASENT version and exit')
     parser.add_argument('--json',dest='json_top',action='store_true',help='with --version: print it as JSON')
@@ -163,6 +171,10 @@ def main(argv=None):
     sub.add_parser('capabilities')
     p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed) and the Claude Code hook');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
     p.add_argument('--no-agent-hook',action='store_true',help='do not write the Claude Code hook into .claude/')
+    p=sub.add_parser('check',parents=[json_flag],help='verify changed dependency files with CAVR and the base policy; exit 0 VERIFIED, 1 REJECTED/BLOCK, 2 UNRESOLVED')
+    p.add_argument('files',nargs='*',help='dependency files (default: every one that differs from the remote base)')
+    p.add_argument('--staged',action='store_true',help='check what is staged for commit (HEAD -> index)')
+    p.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
     p=sub.add_parser('hook',help='the Claude Code hook: `hook claude-code` (run by Claude Code), `hook install claude-code`, `hook uninstall`')
     hooks=p.add_subparsers(dest='hook_action',required=True)
     hooks.add_parser('claude-code',help='answer one PreToolUse call read on stdin: exit 0 allow, 2 block (reason on stderr)')
@@ -189,6 +201,7 @@ def main(argv=None):
     if args.action=='doctor':return doctor_command(args)
     if args.action=='dashboard':return dashboard_command(args)
     if args.action=='hook':return hook_command(args)
+    if args.action=='check':return check_command(args)
     if args.action=='report' and (args.run is None or args.legacy_run is not None):return report_command(args)
     with httpx.Client(base_url=args.url,timeout=180,trust_env=False) as client:
         def call(method,path,body=None):

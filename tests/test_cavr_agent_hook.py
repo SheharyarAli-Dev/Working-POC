@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.cavr import agent_hook, deep_stage, pip_shim
+from backend.cavr import agent_hook, deep_stage, local_run, pip_shim
 from backend.cavr.base_policy import read_base_policy
 from backend.cavr.pypi_client import TransportError, registry_url
 from gate_support import GateRepo, cavr_files, config, git
@@ -403,8 +403,8 @@ def test_the_sandbox_deep_stage_off_without_an_image(hook, monkeypatch):
 
 
 def test_the_hook_deep_budget_fits_inside_the_deadline():
-    budget = agent_hook.DEEP_BUDGET
-    assert budget["gate_run_seconds"] + agent_hook.REPAIR_SECONDS < agent_hook.DEADLINE_SECONDS < agent_hook.HOOK_TIMEOUT_SECONDS
+    budget = local_run.DEEP_BUDGET
+    assert budget["gate_run_seconds"] + local_run.REPAIR_SECONDS < agent_hook.DEADLINE_SECONDS < agent_hook.HOOK_TIMEOUT_SECONDS
     assert budget["package_seconds"] <= budget["gate_run_seconds"]
 
 

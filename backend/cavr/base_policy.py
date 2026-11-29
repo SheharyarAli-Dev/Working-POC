@@ -20,7 +20,7 @@ branches are never read (unlike `gate.defaults.default_base`, which `asent gate`
     6. its CAVR module enabled, with a policy                        (config.documents["cavr_policy"])
 
 The result always has the same keys: `result` "OK" or "UNRESOLVED", `rule`, `reason`, `policy` (the policy dict,
-or None), `repository`, `base` {ref, how, sha} and `config_digest`. Anything that is not OK is UNRESOLVED, and
+or None), `repository`, `base` {ref, how, sha}, `config_digest` and `requirements_files` (the configured ones). Anything that is not OK is UNRESOLVED, and
 the caller blocks: no repository, no remote-tracking base, no `.asent/` on it, a starter or invalid config, CAVR
 disabled. Never raises.
 
@@ -101,7 +101,7 @@ def _no_replace_objects():
 
 def read_base_policy(start) -> dict:
     result = {"result": "UNRESOLVED", "rule": None, "reason": None, "policy": None, "repository": None,
-              "base": {"ref": None, "how": None, "sha": None}, "config_digest": None}
+              "base": {"ref": None, "how": None, "sha": None}, "config_digest": None, "requirements_files": []}
 
     def fail(rule, reason):
         result.update(rule=rule, reason=reason)
@@ -139,7 +139,7 @@ def read_base_policy(start) -> dict:
         policy = config.documents.get("cavr_policy")
         if not isinstance(policy, dict):
             return fail("CAVR_POLICY_MISSING", f"the base branch's {ASENT_DIR}/ has no CAVR policy")
-        result.update(result="OK", rule="BASE_POLICY", policy=policy,
+        result.update(result="OK", rule="BASE_POLICY", policy=policy, requirements_files=list(cavr.requirements_files),
                       reason=f"{ASENT_DIR}/ of {ref} ({how}) at {sha[:12]}")
         return result
     except Exception as exc:  # anything unexpected is "unknown": the caller blocks
