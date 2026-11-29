@@ -2,11 +2,16 @@
 # Written into this virtual environment by `asent init` / `asent guard install`; removed by `asent guard uninstall`.
 #
 # `asent_pip_guard.pth` imports this module at every start of this environment's Python, so it does as little as
-# possible: it puts one finder on sys.meta_path that answers for a single name, pip's `pip._internal.cli.main`, and
-# imports nothing. Only when pip itself is started is that module's `main` wrapped: a pip command that can install
-# (a PIP_WATCHED word, or a subcommand that is not in PIP_HARMLESS) is first checked by `asent guard check`, the same check as the Claude Code hook. VERIFIED: pip runs the
-# hash-pinned install of exactly the verified files. Anything else, also asent missing or failing: pip exits 2 and
-# nothing is installed (fail closed). Every other pip command, and every Python that is not pip, is not affected.
+# possible: it puts one finder on sys.meta_path that answers only for some names of pip, and imports nothing. Only when
+# pip itself is started are its entry points wrapped (ENTRIES: their module and function changed over the versions): a
+# pip command that can install (a PIP_WATCHED word, or a subcommand that is not in PIP_HARMLESS) is first checked by
+# `asent guard check`, the same check as the Claude Code hook. VERIFIED: pip runs the hash-pinned install of exactly the
+# verified files. Anything else, also asent missing or failing: pip exits 2 and nothing is installed (fail closed).
+#
+# No list of entry points is complete (pip 26.3 added `cli`), so pip's command objects are the second stop: one that can
+# install runs only inside an entry point that got asent's answer. A pip that starts in an unknown way is blocked there,
+# and a pip whose command modules are not where they are expected is not imported at all. Every other pip command, and
+# every Python that is not pip, is not affected.
 #
 # `uv` and `poetry` do not use this environment's pip; the shims `bin/uv` and `bin/poetry` call `shim()` below. They
 # work only while the environment is activated (they must come first on PATH).
@@ -22,28 +27,50 @@ TOOL_HARMLESS = {"uv": (("--version",), ("-V",), ("--help",), ("-h",), ("help",)
                         ("pip", "list"), ("pip", "show"), ("pip", "freeze"), ("pip", "check"), ("pip", "tree"), ("pip", "uninstall")),
                  "poetry": (("--version",), ("-V",), ("--help",), ("-h",), ("help",), ("about",), ("check",), ("config",),
                             ("env",), ("init",), ("list",), ("new",), ("search",), ("show",), ("source",), ("version",))}
-TARGET = "pip._internal.cli.main"
+# Where pip starts: pip 20 and later (`main`; since 26.3 also `cli`), 19.3, and 10 to 19.2.
+ENTRIES = ("pip._internal.cli.main", "pip._internal.main", "pip._internal")
+ENTRY_FUNCTIONS = ("main", "cli")
+COMMANDS = "pip._internal.commands."
+HARMLESS_COMMANDS = PIP_HARMLESS + ("configuration",)  # the module of `pip config`
+LAYOUT = {"pip": ("_internal", "commands", "install.py"), "pip._internal": ("commands", "install.py")}
+APPROVED = []  # not empty while pip runs a command that asent allowed
 TIMEOUT_SECONDS = 300  # `asent guard check` answers within its own 270 s deadline
 INSTALL_HINT = ("Install or upgrade ASENT, then retry:   pipx install git+https://github.com/SheharyarAli-Dev/Working-POC\n"
                 "(or set ASENT_BIN to the asent executable). Do not work around this check.")
+UNKNOWN_PIP = ("ASENT blocked pip (fail-closed): this pip is not one the ASENT guard knows (%s), so it cannot check what would be "
+               "installed. Upgrade ASENT, then run `asent guard install`; or use an older pip.")
 
 
 class PipGuardFinder:
     @classmethod
     def find_spec(cls, name, path=None, target=None):
-        if name != TARGET:
+        command = name[len(COMMANDS):] if name.startswith(COMMANDS) else ""
+        if name not in LAYOUT and name not in ENTRIES and (not command or command in HARMLESS_COMMANDS):
             return None
         for finder in sys.meta_path:
             find = getattr(finder, "find_spec", None)
             spec = find(name, path, target) if find is not None and finder is not cls else None
             if spec is not None:
-                spec.loader = GuardedLoader(spec.loader)
+                if name in LAYOUT:
+                    check_layout(spec, LAYOUT[name])
+                if name != "pip":
+                    spec.loader = GuardedLoader(spec.loader)
                 return spec
         return None
 
 
+def check_layout(spec, parts):
+    """Refuse a pip whose install command is not where the guard would see it."""
+    import os
+    folders = list(spec.submodule_search_locations or ())
+    if len(folders) != 1 or not os.path.isfile(os.path.join(folders[0], *parts)):
+        why = UNKNOWN_PIP % (folders[0] if folders else spec.origin)
+        sys.stderr.write(why + "\n")
+        raise ImportError(why)
+
+
 class GuardedLoader:
-    """pip's own loader; after it ran the module, `main` is the guarded one. A failure here means pip does not run."""
+    """pip's own loader; after it ran the module, its entry points or commands are the guarded ones."""
 
     def __init__(self, loader):
         self.loader = loader
@@ -56,7 +83,34 @@ class GuardedLoader:
 
     def exec_module(self, module):
         self.loader.exec_module(module)
-        module.main = guarded(module.main)
+        if module.__name__ in ENTRIES:
+            for name in ENTRY_FUNCTIONS:
+                if callable(getattr(module, name, None)):
+                    setattr(module, name, guarded(getattr(module, name)))
+        else:
+            guard_commands(module)
+
+
+def guard_commands(module):
+    """Every command class of `module` runs only when asent allowed it."""
+    found = [value for value in vars(module).values()
+             if isinstance(value, type) and value.__module__ == module.__name__ and callable(getattr(value, "run", None))]
+    if not found and module.__name__[len(COMMANDS):] in PIP_WATCHED:
+        raise ImportError(UNKNOWN_PIP % module.__name__)
+    for value in found:
+        for name in ("main", "run"):
+            if callable(getattr(value, name, None)):
+                setattr(value, name, only_approved(getattr(value, name)))
+
+
+def only_approved(original):
+    def method(*args, **kwargs):
+        if APPROVED:
+            return original(*args, **kwargs)
+        sys.stderr.write(UNKNOWN_PIP % "it was not started through an entry point the guard knows" + "\n")
+        return 2
+
+    return method
 
 
 def passes(argv):
@@ -74,22 +128,30 @@ def passes(argv):
 def guarded(original):
     def main(args=None):
         argv = list(sys.argv[1:] if args is None else args)
-        if passes(argv):
+        if APPROVED or passes(argv):  # APPROVED: one entry point calls another one
             return original(argv)
         answer = ask("pip", argv)
         if answer["decision"] == "allow":
-            return original(argv)
+            return approved(original, argv)
         if answer["decision"] == "run":
             import os
             # pip's --isolated still reads the global and this environment's pip.conf, which could add a requirement.
             os.environ["PIP_CONFIG_FILE"] = os.devnull
             if answer.get("message"):
                 sys.stderr.write(answer["message"] + "\n")
-            return original(answer["argv"])
+            return approved(original, answer["argv"])
         sys.stderr.write(answer["message"] + "\n")
         return 2
 
     return main
+
+
+def approved(original, argv):
+    APPROVED.append(True)
+    try:
+        return original(argv)
+    finally:
+        APPROVED.pop()
 
 
 def ask(tool, argv):

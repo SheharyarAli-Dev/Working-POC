@@ -15,7 +15,8 @@ def test_init_review_gate(tmp_path, monkeypatch):
     recorded_pypi(monkeypatch, tmp_path)
     repo = GateRepo(tmp_path / "repo")
     repo.commit({**invoice_app_files(), "requirements.txt": "pypdf==6.21.4\n"}, message="project")
-    assert cli.main(["init", "--repository", str(repo.root)]) == 0
+    # The gate is what is tested here: the pre-commit check of `asent init` would already stop the typosquat commit below.
+    assert cli.main(["init", "--no-git-hooks", "--repository", str(repo.root)]) == 0
     starter = repo.commit({}, message="asent init")
 
     code, report, _ = run_cli(repo, starter, starter, tmp_path / "out-starter")

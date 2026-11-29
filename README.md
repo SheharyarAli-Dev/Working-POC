@@ -312,7 +312,7 @@ it: `sh "$(git rev-parse --show-toplevel)/.githooks/pre-commit" || exit 1`. A ho
 **Every check on this page runs on the developer's machine, so it can be bypassed on purpose**: `git commit
 --no-verify`, rebase, `git am`, cherry-pick and fast-forwards (git runs no pre-commit hook for them), a branch without
 `.githooks/`, deleting or editing `.claude/`, `.githooks/`, `.mcp.json` or the guard's files, `disableAllHooks`, an
-untrusted folder, another Python's pip, `uv` or `poetry` without the venv activated, code that calls pip's internals, a
+untrusted folder, another Python's pip, `uv` or `poetry` without the venv activated, code that calls pip's internals below its commands, a
 program asent does not know, or rewritten git refs. They catch ordinary mistakes early and explain them. **The required
 `asent gate` check on every pull request is the guarantee**: it runs outside the developer's machine on the pull
 request's commits with the base commit's `.asent/`. Make it a required status check and protect the default branch

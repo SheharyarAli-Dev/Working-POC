@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -275,6 +276,78 @@ def test_the_guard_survives_a_pip_reinstall(guarded):
     shutil.rmtree(guarded.site / "pip")
     shutil.copytree(_pip_package(), guarded.site / "pip")
     assert guarded.run(guarded.python, "-m", "pip", "install", "x==1").returncode == 2
+
+
+def start_at(guarded, function, added):
+    """Change the venv's pip, whatever its version, so that `python -m pip` starts at `function`; `added` ends its cli/main.py."""
+    main = guarded.site / "pip" / "_internal" / "cli" / "main.py"
+    main.write_text(main.read_text() + "\n\n" + added)
+    start = guarded.site / "pip" / "__main__.py"
+    text, count = re.subn(r"import \w+ as _main", f"import {function} as _main", start.read_text())
+    assert count == 1
+    start.write_text(text)
+
+
+def as_pip_26_3(guarded):
+    """pip 26.3 starts at `cli`; `main` is left for others."""
+    start_at(guarded, "cli", "_start = main\n\n\ndef cli(args=None):\n    return _start(args)\n")
+
+
+def as_a_future_pip(guarded):
+    """An entry point no guard knows."""
+    start_at(guarded, "start", "start = main\nmain = cli = None\n")
+
+
+def test_the_entry_point_of_pip_26_3_is_checked(guarded):
+    as_pip_26_3(guarded)
+    done = guarded.run(guarded.python, "-m", "pip", "install", "x==1")
+    assert done.returncode == 2 and INSTALL_HINT in done.stderr
+    guarded.asent({"decision": "run", "argv": ["install", "--no-index", "replaced==2"], "message": "VERIFIED"})
+    done = guarded.run(guarded.python, "-m", "pip", "install", "asked==1")
+    assert done.returncode == 1 and "replaced==2" in done.stderr and "VERIFIED" in done.stderr
+    assert (guarded.tools / "argv").read_text() == "guard check\n"  # asked once
+    assert guarded.run(guarded.python, "-m", "pip", "list").returncode == 0
+
+
+@pytest.mark.parametrize("arguments", [["install", "--no-index", "x==1"], ["download", "x==1"], ["wheel", "x==1"], ["-q", "install", "x==1"]])
+@pytest.mark.parametrize("reply", [None, {"decision": "allow"}])
+def test_a_pip_that_starts_in_an_unknown_way_is_blocked(guarded, arguments, reply):
+    as_a_future_pip(guarded)
+    if reply:
+        guarded.asent(reply)  # asent is not even asked: the guard does not see the command line
+    before = installed(guarded.site)
+    done = guarded.run(guarded.python, "-m", "pip", *arguments)
+    assert done.returncode == 2 and "not one the ASENT guard knows" in done.stderr and "No matching distribution" not in done.stderr
+    assert installed(guarded.site) == before
+
+
+@pytest.mark.parametrize("arguments", [["list"], ["--version"], ["freeze"], ["show", "pip"], ["config", "list"], ["help", "install"]])
+def test_a_pip_that_starts_in_an_unknown_way_still_lists(guarded, arguments):
+    as_a_future_pip(guarded)
+    done = guarded.run(guarded.python, "-m", "pip", *arguments)
+    assert (done.returncode, done.stderr) == (0, "")
+
+
+def test_a_pip_command_started_from_code_is_blocked(guarded):
+    for call in ("create_command('install').main(['--no-index', 'x==1'])",
+                 "__import__('pip._internal.commands.install', fromlist=['x']).InstallCommand('install', '').run(None, [])"):
+        done = guarded.run(guarded.python, "-c", f"import sys; from pip._internal.commands import create_command; sys.exit({call})")
+        assert done.returncode == 2 and "not one the ASENT guard knows" in done.stderr
+
+
+@pytest.mark.parametrize("change", ["moved", "renamed", "no class"])
+def test_a_pip_with_an_unknown_layout_does_not_install(guarded, change):
+    commands = guarded.site / "pip" / "_internal" / "commands"
+    if change == "moved":
+        shutil.move(commands, commands.with_name("subcommands"))
+    elif change == "renamed":
+        (commands / "install.py").rename(commands / "installer.py")
+    else:
+        (commands / "install.py").write_text("def InstallCommand(*args, **kwargs):\n    raise SystemExit('ran')\n")
+    as_a_future_pip(guarded)
+    done = guarded.run(guarded.python, "-m", "pip", "install", "--no-index", "x==1")
+    assert done.returncode != 0 and "not one the ASENT guard knows" in done.stderr and "ran" not in done.stderr.split()
+    assert guarded.run(guarded.python, "-c", "print(1)").stdout == "1\n"  # Python itself is not affected
 
 
 def _pip_package():

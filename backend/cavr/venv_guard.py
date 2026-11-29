@@ -4,7 +4,8 @@
 
     site-packages/asent_pip_guard.pth   one line, `import asent_pip_guard`: run at every start of that Python
     site-packages/asent_pip_guard.py    the guard (`hook_assets/asent_pip_guard.py`, stdlib only): a finder that
-                                        answers only when pip itself is imported and wraps pip's `main`
+                                        answers only when pip itself is imported, wraps pip's entry points, and stops
+                                        pip's install commands when they are reached any other way
     bin/uv, bin/poetry                  shims (POSIX), unless the venv has its own uv or poetry
 
 `answer(payload)` is `asent guard check`, what the guard asks: {"tool", "argv", "cwd", "project"} on stdin. It is the
@@ -17,7 +18,7 @@ Nothing in the project is executed: the venv's Python is never started to find i
 directory without pyvenv.cfg, or a foreign file at one of the paths is refused before anything is written.
 
 Limits (documented in the README): the shims work only while the venv is activated; another interpreter's pip, a pip
-started with another environment's Python, and code that calls pip's internals directly are not seen.
+started with another environment's Python, and code that calls what lies below pip's commands are not seen.
 """
 from __future__ import annotations
 
