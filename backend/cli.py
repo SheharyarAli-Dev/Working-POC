@@ -21,7 +21,7 @@ import httpx
 from backend.config import VERSION
 from backend.integrations.research_loader import load as load_research
 
-LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check','guard','git-hooks')
+LOCAL_COMMANDS=('init','gate','report','doctor','dashboard','hook','check','guard','git-hooks','mcp')
 
 def emit_json(value):
     print(json.dumps(value,indent=2,default=str))
@@ -48,11 +48,18 @@ def init_command(args):
         from backend.cavr.git_hooks import GitHooksError,install as install_git_hooks
         try:git_hooks=install_git_hooks(Path(args.repository))
         except GitHooksError as e:git_hooks_error=str(e)
-    failed=2 if hook_error or guard_error or git_hooks_error else 0
+    mcp,mcp_error=None,None
+    if not args.no_mcp:  # `asent mcp` for Claude Code: .mcp.json and its approval
+        from backend.cavr.agent_hook_install import HookInstallError
+        from backend.cavr.mcp_config import install as install_mcp
+        try:mcp=install_mcp(Path(args.repository))
+        except HookInstallError as e:mcp_error=str(e)
+    failed=2 if hook_error or guard_error or git_hooks_error or mcp_error else 0
     if args.json:
         emit_json({**report,'starter':True,'agent_hook':{'error':hook_error} if hook_error else hook,
                    'venv_guard':{'error':guard_error} if guard_error else guard,
-                   'git_hooks':{'error':git_hooks_error} if git_hooks_error else git_hooks})
+                   'git_hooks':{'error':git_hooks_error} if git_hooks_error else git_hooks,
+                   'mcp':{'error':mcp_error} if mcp_error else mcp})
         return failed
     for name in report['files']:print(name)
     if report['not_copied']:print('Not approved (not an exact pin): '+', '.join(report['not_copied']))
@@ -69,7 +76,32 @@ def init_command(args):
         print(f'.asent/ was written, but the git pre-commit check was not installed: {git_hooks_error} '
               'Fix that, then run `asent git-hooks install`.',file=sys.stderr)
     if git_hooks:print_git_hooks(git_hooks)
+    if mcp_error:
+        print(f'.asent/ was written, but the MCP server was not configured: {mcp_error} '
+              'Fix that, then run `asent mcp install`.',file=sys.stderr)
+    if mcp:print_mcp(mcp)
     return failed
+
+def print_mcp(result):
+    if result['diff']:print(result['diff'],end='' if result['diff'].endswith('\n') else '\n')
+    print('.mcp.json: '+('changed' if result['mcp_changed'] else 'unchanged'))
+    print('.claude/settings.json: '+('changed' if result['settings_changed'] else 'unchanged'))
+
+def mcp_command(args):
+    if args.mcp_action is None:
+        from backend.cavr.mcp_server import main as serve
+        return serve()
+    from backend.cavr.agent_hook_install import HookInstallError
+    from backend.cavr.mcp_config import install,uninstall
+    repository=Path(args.repository) if args.repository else repository_top()
+    try:result=(install if args.mcp_action=='install' else uninstall)(repository,dry_run=args.dry_run)
+    except HookInstallError as e:
+        if args.json:emit_json({'error':str(e)})
+        else:print(str(e),file=sys.stderr)
+        return 2
+    if args.json:emit_json(result)
+    else:print_mcp(result)
+    return 0
 
 def is_top_level(path):
     from backend.gate.defaults import top_level
@@ -247,8 +279,15 @@ def main(argv=None):
     sub.add_parser('capabilities')
     p=sub.add_parser('init',parents=[json_flag],help='write a starter .asent/ (refused by the gate until reviewed) and the Claude Code hook');p.add_argument('--repository',default='.');p.add_argument('--force',action='store_true')
     p.add_argument('--no-agent-hook',action='store_true',help='do not write the Claude Code hook into .claude/')
+    p.add_argument('--no-mcp',action='store_true',help='do not write .mcp.json or enable the server in .claude/settings.json')
     p.add_argument('--no-git-hooks',action='store_true',help='do not write .githooks/pre-commit or set core.hooksPath')
     p.add_argument('--no-venv-guard',action='store_true',help='do not write the pip / uv / poetry guard into the project venv')
+    p=sub.add_parser('mcp',help='an MCP server on stdin/stdout with one tool, check_package(name, version); `mcp install`, `mcp uninstall` (.mcp.json)')
+    actions=p.add_subparsers(dest='mcp_action')
+    for name in ('install','uninstall'):
+        q=actions.add_parser(name,parents=[json_flag],help=f'{name} the server in .mcp.json and .claude/settings.json')
+        q.add_argument('--repository',help='project top level (default: the git repository containing the current folder)')
+        q.add_argument('--dry-run',action='store_true',help='show the diff, write nothing')
     p=sub.add_parser('git-hooks',help='the git pre-commit check of staged dependency files: `git-hooks install`, `git-hooks uninstall`')
     actions=p.add_subparsers(dest='git_hooks_action',required=True)
     q=actions.add_parser('install',parents=[json_flag],help='write .githooks/pre-commit; set core.hooksPath unless other hooks exist')
@@ -297,6 +336,7 @@ def main(argv=None):
     if args.action=='check':return check_command(args)
     if args.action=='guard':return guard_command(args)
     if args.action=='git-hooks':return git_hooks_command(args)
+    if args.action=='mcp':return mcp_command(args)
     if args.action=='report' and (args.run is None or args.legacy_run is not None):return report_command(args)
     with httpx.Client(base_url=args.url,timeout=180,trust_env=False) as client:
         def call(method,path,body=None):

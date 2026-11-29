@@ -157,6 +157,8 @@ def doctor(work, monkeypatch):
 
 
 def init(work, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)  # the machine's own core.hooksPath is not part of the fixture
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
     repo = GateRepo(work / "repo")
     repo.commit({"requirements.txt": "pypdf==6.19.0\n"}, message="project")
     code, result = _json_stdout(["init", "--json", "--repository", str(repo.root)])

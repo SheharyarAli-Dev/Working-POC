@@ -14,7 +14,7 @@ hand-written or edited. To regenerate (from the repository root):
 | `reports/sable-block.json` | `asent gate --json` | BLOCK: SABLE REGRESSED (`scenarios/sable/regressed`) |
 | `reports/satra-block.json` | `asent gate --json` | BLOCK: SATRA REJECT (`can_access` returns True; trusted test `test_other_user_denied` fails), CAVR VERIFIED (`NOTHING_TO_VERIFY`). Written on a GitHub runner with Docker by the manual workflow "VS Code extension fixtures" (artifact `vscode-asent-fixtures`); the artifact's `doctor.json` was not used. |
 | `doctor/doctor.json` | `asent doctor --json` | not ready: Docker is not installed on the machine that wrote it |
-| `init/init.json` | `asent init --json` | starter `.asent/` written |
+| `init/init.json` | `asent init --json` | starter `.asent/`, Claude Code hook, `.githooks`, `.mcp.json` written; no venv |
 | `dashboard/dashboard.json` | the line `asent dashboard --json` prints | the server itself was not started |
 | `check/check-block.json` | `asent check --json` | BLOCK: `reqeusts==2.31.0` on line 2 is on the denylist (nothing downloaded) |
 | `git-hooks/git-hooks-set.json` | `asent git-hooks install --auto --json` | `core.hooksPath` set to the committed `.githooks` |
