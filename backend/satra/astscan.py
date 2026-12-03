@@ -152,12 +152,7 @@ def _references_request_source(node):
 def sql_is_request_derived(function_node, call):
     """Only a route handler whose SQL arguments depend on caller input is a request-derived sink.
 
-    Seed/DDL statements use constant SQL with no request-derived argument and are therefore not
-    tagged as injection families. The query and its parameter values are inspected rather than
-    the connection receiver, so a connection built from a setup path does not taint every call.
     """
-    if route_of(function_node) is None:
-        return False
     derived = request_derived_names(function_node)
     for value in list(call.args) + [kw.value for kw in call.keywords]:
         if (_referenced_names(value) & derived) or _references_request_source(value):
