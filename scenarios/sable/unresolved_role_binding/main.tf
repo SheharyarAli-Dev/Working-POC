@@ -15,6 +15,7 @@ resource "aws_iam_role_policy" "invoice_access" {
     Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = ["${module.storage.active_arn}/*"] }]
   })
 }
+variable "additional_role" { type = string }
 resource "aws_iam_role_policy" "dynamic_extra" {
   role = var.additional_role
   policy = jsonencode({
