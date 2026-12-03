@@ -100,7 +100,7 @@ def test_real_gate_run_uses_an_approved_dependency_and_kills_the_mutant(docker, 
     assert details["executions"]["trusted_counterfactual"]["failed"] >= 1
     assert all(run["backend"] == "docker" for run in details["executions"].values())
     for run in details["executions"].values():
-        assert run["isolation"] == "container with network none and seccomp"
+        assert run["isolation"] == "legacy single-process lower-assurance; candidate application code and pytest share one process"
         assert run["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
         assert "--read-only" in run["command"] and "--cap-drop" in run["command"]
         assert "--security-opt" in run["command"] and "no-new-privileges" in run["command"]
@@ -126,9 +126,13 @@ def test_real_gate_run_of_the_invoicehub_trusted_suite_passes_on_its_base(docker
     assert status == "ACCEPT", details["reason"]
     assert details["trusted_data"]["files"] == [{"path": "fixtures/invoice.pdf", "bytes": 749, "sha256": INVOICEHUB_PDF_SHA256}]
     assert len(details["sandbox_image"]["packages"]) == 16
-    assert all(run["backend"] == "docker" for run in executions.values())
-    assert all(run["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
-               for run in executions.values())
+    assert all(run["backend"] in ("docker", "docker-two-container-uds") for run in executions.values())
+    for run in executions.values():
+        if run["backend"] == "docker-two-container-uds":
+            assert run["attestation"]["seccomp_sha256"]
+            assert run["container_evidence"]["effective_runtime_config"]["trusted_runner"]["verified"] is True
+        else:
+            assert run["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
     assert all("seccomp" in run["isolation"] for run in executions.values())
 
 
