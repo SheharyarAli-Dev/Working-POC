@@ -1,4 +1,5 @@
 import ast
+import copy
 import difflib
 
 ROUTE_VERBS = {"get", "post", "put", "delete", "patch", "route", "head", "options"}
@@ -46,6 +47,122 @@ def own_nodes(function_node):
         if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
             continue
         pending.extend(ast.iter_child_nodes(current))
+
+
+class _NestedDefinitionStripper(ast.NodeTransformer):
+    """Remove nested function/class definitions so a parent scope can be compared on its own body."""
+
+    def visit_FunctionDef(self, node):
+        return None
+
+    def visit_AsyncFunctionDef(self, node):
+        return None
+
+    def visit_ClassDef(self, node):
+        return None
+
+
+def own_structure_signature(function_node):
+    """AST structure of a function's own header and body, excluding nested definitions.
+
+    Line numbers are excluded by ``ast.dump``. A reformatted file therefore keeps the same
+    signature, and a change inside a nested route handler does not make its enclosing factory
+    (for example ``create_app``) look like a changed security region.
+    """
+    clone = copy.deepcopy(function_node)
+    own_body = [stmt for stmt in clone.body
+                if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    stripper = _NestedDefinitionStripper()
+    stripped = [stripper.visit(stmt) for stmt in own_body]
+    clone.body = [stmt for stmt in stripped if stmt is not None]
+    return ast.dump(clone, annotate_fields=False, include_attributes=False)
+
+
+def is_container_scope(function_node):
+    """True when the function only contains other functions/classes (a factory or setup scope)."""
+    for node in ast.walk(function_node):
+        if node is function_node:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return True
+    return False
+
+
+def _target_names(node):
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names = set()
+        for item in node.elts:
+            names |= _target_names(item)
+        return names
+    return set()
+
+
+def _referenced_names(node):
+    return {child.id for child in ast.walk(node) if isinstance(child, ast.Name)}
+
+
+REQUEST_SOURCE_NAMES = {
+    "request", "session", "user", "current_user", "auth", "principal", "token",
+    "payload", "query", "params", "headers", "form", "body", "data",
+}
+
+
+def request_derived_names(function_node):
+    """Names in a function that are function parameters or assigned from such a value."""
+    derived = set()
+    args = function_node.args
+    for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+        derived.add(arg.arg)
+    if args.vararg:
+        derived.add(args.vararg.arg)
+    if args.kwarg:
+        derived.add(args.kwarg.arg)
+
+    changed = True
+    while changed:
+        changed = False
+        for node in own_nodes(function_node):
+            value, targets = None, []
+            if isinstance(node, ast.Assign):
+                value, targets = node.value, node.targets
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None:
+                value, targets = node.value, [node.target]
+            if value is None:
+                continue
+            if _referenced_names(value) & derived:
+                for target in targets:
+                    for name in _target_names(target):
+                        if name not in derived:
+                            derived.add(name)
+                            changed = True
+    return derived
+
+
+def _references_request_source(node):
+    for child in ast.walk(node):
+        if isinstance(child, ast.Attribute) and owner_name_of(child) in REQUEST_SOURCE_NAMES:
+            return True
+        if isinstance(child, ast.Name) and child.id in REQUEST_SOURCE_NAMES:
+            return True
+    return False
+
+
+def sql_is_request_derived(function_node, call):
+    """Only a route handler whose SQL arguments depend on caller input is a request-derived sink.
+
+    Seed/DDL statements use constant SQL with no request-derived argument and are therefore not
+    tagged as injection families. The query and its parameter values are inspected rather than
+    the connection receiver, so a connection built from a setup path does not taint every call.
+    """
+    if route_of(function_node) is None:
+        return False
+    derived = request_derived_names(function_node)
+    for value in list(call.args) + [kw.value for kw in call.keywords]:
+        if (_referenced_names(value) & derived) or _references_request_source(value):
+            return True
+    return False
 
 
 def span_start(function_node):
@@ -161,7 +278,7 @@ def scan_function(function_node):
             holder = owner_name_of(node.func)
             if attribute in SQL_CALLS:
                 shape = sql_shape(node)
-                if shape:
+                if shape and sql_is_request_derived(function_node, node):
                     note(shape, node)
             if attribute in COMMAND_CALLS and holder in COMMAND_OWNERS:
                 shell_flag = any(kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in node.keywords)
@@ -188,9 +305,10 @@ def scan_function(function_node):
     return {"route": route, "markers": markers, "kinds": sorted({item["kind"] for item in markers})}
 
 
-def families_for(kinds, route):
+def families_for(kinds, route, changed_kinds=None):
     chosen = []
     kind_set = set(kinds)
+    active = set(changed_kinds) if changed_kinds is not None else set(kinds)
     path_has_parameter = bool(route and "{" in route["path"] or route and "<" in route["path"])
     if kind_set & {"ownership_compare"} or (path_has_parameter and "deny_guard" in kind_set and "role_check" in kind_set):
         chosen.append("AUTHZ.IDOR.001")
@@ -202,19 +320,24 @@ def families_for(kinds, route):
         chosen.append("AUTH.REQ.001")
     if "auth_dependency" in kind_set and route and path_has_parameter and "AUTHZ.IDOR.001" not in chosen:
         chosen.append("AUTHZ.IDOR.001")
-    if kind_set & {"sql_string_built", "sql_parameterized", "sql_dynamic"}:
+    # Sink families are only emitted when the sink itself changed in the diff. An unchanged
+    # parameterized query in an IDOR-only change must not synthesize a second SQL contract.
+    sql_kinds = {"sql_string_built", "sql_parameterized", "sql_dynamic"}
+    if kind_set & sql_kinds and (changed_kinds is None or active & sql_kinds):
         chosen.append("INJ.SQL.001")
-    if kind_set & {"file_access", "containment_check"}:
+    if kind_set & {"file_access", "containment_check"} and (
+            changed_kinds is None or active & {"file_access", "containment_check"}):
         chosen.append("PATH.TRAV.001")
-    if "command_exec" in kind_set:
+    if "command_exec" in kind_set and (changed_kinds is None or "command_exec" in active):
         chosen.append("INJ.CMD.001")
-    if "deserialize_pickle" in kind_set:
+    if "deserialize_pickle" in kind_set and (changed_kinds is None or "deserialize_pickle" in active):
         chosen.append("DESER.INSEC.001")
-    if "outbound_http" in kind_set:
+    if "outbound_http" in kind_set and (changed_kinds is None or "outbound_http" in active):
         chosen.append("SSRF.WEBHOOK.001")
-    if "template_render" in kind_set:
+    if "template_render" in kind_set and (changed_kinds is None or "template_render" in active):
         chosen.append("XSS.STORED.001")
-    if "state_changing_route" in kind_set and "session_use" in kind_set:
+    if ("state_changing_route" in kind_set and "session_use" in kind_set
+            and (changed_kinds is None or active & {"state_changing_route", "session_use"})):
         chosen.append("AUTH.CSRF.001")
     seen = []
     for item in chosen:
@@ -240,6 +363,21 @@ def changed_line_ranges(before_text, after_text):
             continue
         ranges.append({"tag": tag, "before": [first_a + 1, last_a], "after": [first_b + 1, last_b], "zero_width_after": first_b == last_b})
     return ranges
+
+
+def changed_line_numbers(ranges):
+    """One-based candidate line numbers covered by non-equal diff opcodes."""
+    numbers = set()
+    for item in ranges:
+        low, high = item.get("after", [0, 0])
+        if item.get("zero_width_after"):
+            if low:
+                numbers.add(low)
+            continue
+        for number in range(low, high + 1):
+            if number:
+                numbers.add(number)
+    return sorted(numbers)
 
 
 def span_touches(function_node, ranges):

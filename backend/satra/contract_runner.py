@@ -1,19 +1,132 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import ast
+import uuid
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from backend.config import ROOT
 from backend.satra.trust import TRUST_DIR, verify_manifest
+from backend.satra.security_contract import CONTRACT_LOCALIZED_FAMILY
 from backend.satra import pytest_runner
 
 
-def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
+def _slug(value):
+    return re.sub(r"[^a-zA-Z0-9_.-]+", "-", str(value or "run")).strip("-")[:40] or "run"
+
+
+def _engine_run(engine, args, timeout=10):
+    try:
+        return subprocess.run([engine, *args], capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+
+
+def _engine_json(engine, args, timeout=10):
+    proc = _engine_run(engine, args, timeout=timeout)
+    if proc is None or proc.returncode != 0 or not (proc.stdout or "").strip():
+        return None
+    try:
+        return json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return None
+
+
+def _engine_text(engine, args, timeout=10):
+    proc = _engine_run(engine, args, timeout=timeout)
+    if proc is None:
+        return None
+    text = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    return text or None
+
+
+def _capture_container_evidence(engine, image, container_name, cid_file, expected):
+    """Capture real container/image identity and the applied sandbox configuration."""
+    evidence = {
+        "container_id": None,
+        "container_name": container_name,
+        "image": image,
+        "image_id": None,
+        "image_repo_digests": [],
+        "inspect": None,
+        "logs": None,
+        "config_mismatches": [],
+        "error": None,
+        "verified": False,
+    }
+    try:
+        if cid_file.exists():
+            evidence["container_id"] = cid_file.read_text(encoding="utf-8", errors="replace").strip() or None
+    except OSError as exc:
+        evidence["error"] = "container id file unreadable: %s" % exc
+
+    target = evidence["container_id"] or container_name
+    image_info = _engine_json(engine, ["image", "inspect", image])
+    if isinstance(image_info, list) and image_info:
+        entry = image_info[0] if isinstance(image_info[0], dict) else {}
+        evidence["image_id"] = entry.get("Id")
+        evidence["image_repo_digests"] = entry.get("RepoDigests") or []
+    else:
+        evidence["error"] = evidence["error"] or "image inspect unavailable"
+
+    inspect_info = _engine_json(engine, ["inspect", target])
+    if isinstance(inspect_info, list) and inspect_info and isinstance(inspect_info[0], dict):
+        data = inspect_info[0]
+        config = data.get("Config") or {}
+        host = data.get("HostConfig") or {}
+        evidence["inspect"] = {
+            "id": data.get("Id"),
+            "image": data.get("Image"),
+            "config_image": config.get("Image"),
+            "user": config.get("User"),
+            "network_mode": host.get("NetworkMode"),
+            "readonly_rootfs": host.get("ReadonlyRootfs"),
+            "cap_drop": host.get("CapDrop"),
+            "memory": host.get("Memory"),
+            "nano_cpus": host.get("NanoCpus"),
+            "pids_limit": host.get("PidsLimit"),
+            "cmd": config.get("Cmd"),
+        }
+        mismatches = evidence["config_mismatches"]
+        if not evidence["container_id"]:
+            mismatches.append("container id was not captured")
+        if not evidence["image_id"]:
+            mismatches.append("image id was not captured")
+        elif data.get("Image") != evidence["image_id"]:
+            mismatches.append("running container image differs from the inspected image")
+        if evidence["inspect"]["id"] != evidence["container_id"]:
+            mismatches.append("inspected container id differs from the cidfile id")
+        if (host.get("NetworkMode") or "") != expected.get("network_mode"):
+            mismatches.append("network mode is %r, expected %r" % (host.get("NetworkMode"), expected.get("network_mode")))
+        if bool(host.get("ReadonlyRootfs")) is not True:
+            mismatches.append("read-only root filesystem is not enabled")
+        if "ALL" not in (host.get("CapDrop") or []):
+            mismatches.append("capability drop ALL is not applied")
+        if expected.get("user") and (config.get("User") or "") != expected.get("user"):
+            mismatches.append("container user is %r, expected %r" % (config.get("User"), expected.get("user")))
+        if expected.get("cmd") and list(config.get("Cmd") or []) != list(expected.get("cmd")):
+            mismatches.append("container command differs from the requested launch")
+        evidence["verified"] = not mismatches
+    else:
+        evidence["error"] = evidence["error"] or "container inspect unavailable"
+
+    evidence["logs"] = _engine_text(engine, ["logs", target])
+    return evidence
+
+
+def _remove_container(engine, target):
+    if not target:
+        return False
+    return _engine_run(engine, ["rm", "-f", target], timeout=10) is not None
+
+
+def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30, run_id=None,
+                      execution_role=None, snapshot=None, image="asent-sandbox:local"):
     start_time = time.perf_counter()
     manifest_check = verify_manifest()
     if not manifest_check["valid"]:
@@ -45,44 +158,70 @@ def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
                 "tests": [], "sandboxed": False, "seccomp_args": []}
 
     junit_xml = out_path / "junit.xml"
-    work_root = None
-    if engine:
-        work_root = Path(tempfile.mkdtemp(prefix="satra-ct-"))
-        work = work_root / "project"
-        shutil.copytree(worktree_dir, work, ignore=shutil.ignore_patterns(".git", "__pycache__"))
-        user_flag = ["-u", "%d:%d" % (os.getuid(), os.getgid())] if hasattr(os, "getuid") else []
-        cmd = [engine, "run", "--rm", *user_flag, "--network", "none", "--read-only", "--cap-drop", "ALL",
-               "--security-opt", "no-new-privileges", *seccomp_args, "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
-               "--tmpfs", "/tmp:rw,nosuid,size=64m",
-               "-v", str(work) + ":/work:rw", "-v", str(TRUST_DIR) + ":/trusted:ro", "-v", str(out_path) + ":/out:rw",
-               "-w", "/work", "-e", "PYTHONPATH=/work", "-e", "PYTHONDONTWRITEBYTECODE=1",
-               "asent-sandbox:local", "python", "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
-               "-c", "/trusted/trusted_pytest.ini", "--junitxml=/out/junit.xml", "--rootdir", "/trusted",
-               "/trusted/" + test_rel_path]
-        run_kwargs = {}
-    else:  # Required seccomp cannot be honored by an in-process host fallback.
-        return {"verdict": "INCONCLUSIVE", "reason": "Required SATRA seccomp profile is only supported by a Docker/Podman runner",
-                "tests": [], "sandboxed": False, "seccomp_args": []}
+    work_root = Path(tempfile.mkdtemp(prefix="satra-ct-"))
+    work = work_root / "project"
+    shutil.copytree(worktree_dir, work, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    user_flag = ["-u", "%d:%d" % (os.getuid(), os.getgid())] if hasattr(os, "getuid") else []
+    user_value = user_flag[1] if user_flag else ""
+    container_name = "satra-%s-%s" % (_slug(run_id), uuid.uuid4().hex[:12])
+    cid_file = out_path / "container.cid"
+    container_cmd = ["python", "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider",
+                     "-c", "/trusted/trusted_pytest.ini", "--junitxml=/out/junit.xml", "--rootdir", "/trusted",
+                     "/trusted/" + test_rel_path]
+    cmd = [engine, "run", "--name", container_name, "--cidfile", str(cid_file), *user_flag,
+           "--network", "none", "--read-only", "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges", *seccomp_args, "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
+           "--tmpfs", "/tmp:rw,nosuid,size=64m",
+           "-v", str(work) + ":/work:rw", "-v", str(TRUST_DIR) + ":/trusted:ro", "-v", str(out_path) + ":/out:rw",
+           "-w", "/work", "-e", "PYTHONPATH=/work", "-e", "PYTHONDONTWRITEBYTECODE=1",
+           image, *container_cmd]
+    expected_config = {"network_mode": "none", "user": user_value, "cmd": container_cmd, "image": image}
 
+    proc = None
+    timeout_hit = False
+    failure_reason = None
+    container_evidence = {"container_id": None, "container_name": container_name, "image": image,
+                          "image_id": None, "image_repo_digests": [], "inspect": None, "logs": None,
+                          "config_mismatches": ["evidence capture did not complete"], "error": None,
+                          "verified": False}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **run_kwargs)
-    except subprocess.TimeoutExpired:
-        return {
-            "verdict": "INCONCLUSIVE",
-            "reason": f"Execution timed out after {timeout} seconds",
-            "tests": [],
-            "sandboxed": bool(engine)
-        }
-    except Exception as e:
-        return {
-            "verdict": "INCONCLUSIVE",
-            "reason": f"Execution failed: {str(e)}",
-            "tests": [],
-            "sandboxed": bool(engine)
-        }
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timeout_hit = True
+            failure_reason = f"Execution timed out after {timeout} seconds"
+        except Exception as e:
+            failure_reason = f"Execution failed: {str(e)}"
+
+        # Capture identity, inspect and logs while the container still exists.
+        container_evidence = _capture_container_evidence(
+            engine, image, container_name, cid_file, expected_config)
+        container_evidence["run_id"] = run_id
+        container_evidence["execution_role"] = execution_role
+        container_evidence["snapshot"] = snapshot
+        container_evidence["expected_config"] = expected_config
+        container_evidence["launch_command"] = cmd
+        container_evidence["exit_code"] = proc.returncode if proc is not None else None
     finally:
-        if work_root:
-            shutil.rmtree(work_root, ignore_errors=True)
+        removed = _remove_container(engine, container_evidence.get("container_id") or container_name)
+        container_evidence["removed"] = removed
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    runtime_verified = bool(container_evidence.get("verified"))
+    assurance = "VERIFIED" if runtime_verified else "DOWNGRADED"
+    if timeout_hit or failure_reason:
+        return {
+            "verdict": "INCONCLUSIVE",
+            "reason": failure_reason,
+            "tests": [],
+            "sandboxed": True,
+            "command": cmd,
+            "container_evidence": container_evidence,
+            "runtime_evidence_verified": runtime_verified,
+            "container_id": container_evidence.get("container_id"),
+            "image_id": container_evidence.get("image_id"),
+            "assurance": assurance,
+        }
 
     tests = []
     if junit_xml.exists():
@@ -135,6 +274,11 @@ def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
         "isolation": "container with network none and seccomp",
         "seccomp_args": seccomp_args,
         "command": cmd,
+        "container_evidence": container_evidence,
+        "runtime_evidence_verified": runtime_verified,
+        "container_id": container_evidence.get("container_id"),
+        "image_id": container_evidence.get("image_id"),
+        "assurance": assurance,
     }
 
 
@@ -208,10 +352,16 @@ def _rule_test_functions(path, rule_id, contract):
 
 
 def trusted_tests_for_contract(trusted_tests_dir, available_stems, contract):
-    """Map a frozen contract to qualifying functions in the frozen base trusted suite."""
+    """Map a frozen contract to qualifying functions in the frozen base trusted suite.
+
+    Trusted suites declare localized families (``AUTHZ.IDOR.001``), while a synthesized contract
+    may carry the frozen policy route id (``POL-INV-READ``). Prefer the contract's family marker
+    and fall back to its rule id.
+    """
     directory = Path(trusted_tests_dir)
+    marker = contract.get("family") or contract.get("rule_id") or ""
     return {stem: functions for stem in sorted(set(available_stems))
-            if (functions := _rule_test_functions(directory / (stem + ".py"), contract.get("rule_id"), contract))}
+            if (functions := _rule_test_functions(directory / (stem + ".py"), marker, contract))}
 
 
 def select_tests_for_regions(regions, available_stems=None, return_details=False, contract=None,
@@ -235,6 +385,16 @@ def select_tests_for_regions(regions, available_stems=None, return_details=False
     touched_functions = set()
 
     for r in (regions or []):
+        # Container scopes (factories such as create_app) are not the changed security
+        # boundary, and a region whose changed lines do not intersect its own span is not
+        # evidence for selecting tests from that function.
+        if r.get("is_container"):
+            continue
+        changed_lines = r.get("changed_lines")
+        start, end = r.get("start_line"), r.get("end_line")
+        if changed_lines and start is not None and end is not None:
+            if not any(start <= line <= end for line in changed_lines):
+                continue
         for fam in r.get("families", []):
             touched_families.add(fam)
         if r.get("route"):
@@ -242,16 +402,22 @@ def select_tests_for_regions(regions, available_stems=None, return_details=False
         if r.get("function"):
             touched_functions.add(r["function"])
 
+    contract_family = None
+    if contract:
+        contract_family = contract.get("family") or CONTRACT_LOCALIZED_FAMILY.get(contract.get("rule_id"))
+
     selected_stems = set()
     for fam in touched_families:
         if fam in FAMILY_TO_TEST:
             selected_stems.add(FAMILY_TO_TEST[fam])
+    if contract_family and not selected_stems and contract_family in FAMILY_TO_TEST:
+        selected_stems.add(FAMILY_TO_TEST[contract_family])
 
     contract_tests = {}
     if contract and trusted_tests_dir is not None:
         contract_tests = trusted_tests_for_contract(trusted_tests_dir, all_stems, contract)
-        if contract.get("rule_id") in touched_families:
-            mapped_stem = FAMILY_TO_TEST.get(contract["rule_id"])
+        if contract_family in touched_families:
+            mapped_stem = FAMILY_TO_TEST.get(contract_family)
             if mapped_stem not in all_stems and contract_tests:
                 selected_stems.discard(mapped_stem)
                 selected_stems.update(contract_tests)
@@ -299,19 +465,28 @@ def select_tests_for_regions(regions, available_stems=None, return_details=False
             reason = "Pruned (no AST code intersection or route touched in PR)"
         selection_map[stem] = {"selected": is_sel, "reason": reason}
 
+    pruned_tests = sorted(set(all_stems) - selected_stems)
+    optimized = bool(pruned_tests) and fallback_reason is None
     selection = {
         "available_tests": all_stems,
         "requested_tests": sorted(requested_stems),
         "selected_tests": sorted(selected_stems),
+        "pruned_tests": pruned_tests,
         "fallback": fallback_reason is not None,
         "reason": fallback_reason or "Selected mapped trusted tests for the localized regions",
         "contract_tests": {stem: functions for stem, functions in contract_tests.items() if stem in selected_stems},
+        "optimization": {
+            "claimed": optimized,
+            "reason": ("Pruned %d unrelated test family/families with localized evidence" % len(pruned_tests))
+                      if optimized else "No optimization claimed; every available trusted family was selected",
+        },
         "tests": selection_map,
     }
     return (selected_stems, selection_map, selection) if return_details else (selected_stems, selection_map)
 
 
-def trusted_suite(worktree_dir, output_dir, target_families=None):
+def trusted_suite(worktree_dir, output_dir, target_families=None, run_id=None,
+                  execution_role=None, snapshot=None):
     """Run trusted family tests against a worktree. If target_families is provided,
     only executes the impacted test families; unaffected test families are safely pruned."""
     families = {}
@@ -334,7 +509,9 @@ def trusted_suite(worktree_dir, output_dir, target_families=None):
             continue
 
         rel = "trusted_tests/" + test_file.name
-        families[stem] = run_contract_test(worktree_dir, rel, Path(output_dir) / stem, timeout=60)
+        families[stem] = run_contract_test(
+            worktree_dir, rel, Path(output_dir) / stem, timeout=60,
+            run_id=run_id, execution_role=execution_role, snapshot=snapshot)
 
     executed_families = [f for f in families.values() if not f.get("pruned")]
     has_executed = len(executed_families) > 0
@@ -360,6 +537,23 @@ def trusted_suite(worktree_dir, output_dir, target_families=None):
         reason = "inconclusive families: %s" % ", ".join(inconclusive) if inconclusive else None
         backend = "docker" if all(f.get("sandboxed") for f in executed_families) else "host"
 
+    container_ids, evidence_by_family = {}, {}
+    image_id, image_repo_digests = None, []
+    for name, family in families.items():
+        evidence = family.get("container_evidence")
+        evidence_by_family[name] = evidence
+        if not evidence:
+            continue
+        container_ids[name] = evidence.get("container_id")
+        if image_id is None and evidence.get("image_id"):
+            image_id = evidence["image_id"]
+        if not image_repo_digests and evidence.get("image_repo_digests"):
+            image_repo_digests = evidence["image_repo_digests"]
+    runtime_verified = bool(executed_families) and all(
+        (family.get("container_evidence") or {}).get("verified") for family in executed_families)
+    first_command = next((family.get("command") for family in executed_families
+                          if family.get("command")), None)
+
     return {
         "available": available,
         "exit_code": exit_code,
@@ -376,9 +570,20 @@ def trusted_suite(worktree_dir, output_dir, target_families=None):
                 "sandboxed": f.get("sandboxed", False),
                 "passed": f.get("passed", 0),
                 "failed": f.get("failed", 0),
+                "runtime_evidence_verified": bool(
+                    (f.get("container_evidence") or {}).get("verified")),
+                "container_id": (f.get("container_evidence") or {}).get("container_id"),
+                "image_id": (f.get("container_evidence") or {}).get("image_id"),
             }
             for n, f in families.items()
         },
+        "container_ids": container_ids,
+        "container_evidence": evidence_by_family,
+        "image_digest": image_id,
+        "image_repo_digests": image_repo_digests,
+        "runtime_evidence_verified": runtime_verified,
+        "command": first_command,
+        "docker_command": " ".join(first_command) if first_command else None,
         "reason": reason,
         "backend": backend,
     }

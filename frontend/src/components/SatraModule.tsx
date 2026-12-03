@@ -9,6 +9,7 @@ import {
 import { SatraCommitPicker } from './satra/SatraCommitPicker';
 import { SatraGateMatrix } from './satra/SatraGateMatrix';
 import { SatraEvidenceDrawer } from './satra/SatraEvidenceDrawer';
+import { SatraRunEvidence } from './satra/SatraRunEvidence';
 import { gateCounts, summarizeExecution } from './satraEvidencePresentation';
 import { proofMetadata, proofValue } from './satraProofPresentation';
 
@@ -106,6 +107,8 @@ export const SatraModule: React.FC = () => {
   const [proposedPatch, setProposedPatch] = useState<any>(null);
 
   // Sandbox and Gates
+  const [runEvidence, setRunEvidence] = useState<any>(null);
+  const [selectionDetails, setSelectionDetails] = useState<any>(null);
   const [testSelection, setTestSelection] = useState<any>(null);
   const [containerLifecycle, setContainerLifecycle] = useState<'idle' | 'created' | 'locked' | 'running' | 'completed'>('idle');
   const [terminalLogs, setTerminalLogs] = useState<string[]>([]);
@@ -154,6 +157,8 @@ export const SatraModule: React.FC = () => {
       }
       if (evRes && evRes.ok) {
         const ev = await evRes.json();
+        setRunEvidence(ev);
+        setSelectionDetails(ev.test_selection_details || null);
         setEvidenceSource(ev.simulated === true ? 'RECORDED SCENARIO · SIMULATED EVIDENCE' : ev.simulated === false ? 'EXECUTED RUN · BACKEND REPORTED NON-SIMULATED' : 'Evidence source not recorded');
         if (ev.decision) {
           const counts = gateCounts(ev.gates);
@@ -251,6 +256,30 @@ export const SatraModule: React.FC = () => {
     }
   }, [terminalLogs]);
 
+  // A closed EventSource must not leave the dashboard visually RUNNING. While a run is
+  // in flight, reconcile against the persisted evidence endpoint; evidence is only
+  // written once the backend run has ended, so this cannot clear an active run early.
+  useEffect(() => {
+    if (!isRunning || !activeRunId) return;
+    let cancelled = false;
+    const reconcile = async () => {
+      try {
+        const res = await fetch(`/api/satra/runs/${activeRunId}/evidence`);
+        if (!res.ok) return;
+        const ev = await res.json();
+        if (!cancelled && ev?.decision) await syncRunState(activeRunId);
+      } catch {
+        /* keep waiting for the next bounded check */
+      }
+    };
+    const timer = setInterval(reconcile, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isRunning, activeRunId]);
+
   const copyToClipboard = (text: string, id: string) => {
     navigator.clipboard.writeText(text);
     setCopiedHash(id);
@@ -283,6 +312,8 @@ export const SatraModule: React.FC = () => {
     setApprovedRecommit(null);
     setIsApproving(false);
     setApprovalError(null);
+    setRunEvidence(null);
+    setSelectionDetails(null);
     setTestSelection(null);
     setProofData(null);
 
@@ -818,6 +849,11 @@ export const SatraModule: React.FC = () => {
           </div>
         )}
 
+        {/* Run evidence at a glance (SATRA) */}
+        {runEvidence && (
+          <SatraRunEvidence evidence={runEvidence} proof={proofData} sourceLabel={evidenceSource} />
+        )}
+
         {/* 2. DIFF & SECURITY REGIONS */}
         {diffData && (
           <div>
@@ -1180,23 +1216,25 @@ export const SatraModule: React.FC = () => {
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                     <Sparkles size={14} color="#38bdf8" />
                     <span style={{ fontSize: '11.5px', fontWeight: 700, color: '#f8fafc' }}>
-                      Optimized Regression Test Selection (PR-Aware RTS)
+                      Regression Test Selection (PR-Aware RTS)
                     </span>
                   </div>
                   <span style={{
-                    fontSize: '10.5px',
-                    fontWeight: 600,
-                    color: '#38bdf8',
+                    fontSize: '10px',
+                    fontWeight: 700,
+                    color: selectionDetails?.optimization?.claimed === true ? '#a7f3d0' : '#94a3b8',
                     background: '#0284c715',
-                    border: '1px solid #0284c740',
+                    border: `1px solid ${selectionDetails?.optimization?.claimed === true ? '#0284c740' : '#33415540'}`,
                     padding: '2px 8px',
                     borderRadius: '4px'
                   }}>
-                    Semantic AST & Route-Slicing
+                    {selectionDetails?.optimization?.claimed === true ? 'TESTS PRUNED' : 'NO PRUNING CLAIMED'}
                   </span>
                 </div>
                 <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '10px' }}>
-                  Dynamically selected security tests based on modified AST symbols and routes. Unaffected test families are safely pruned to optimize sandbox execution.
+                  {selectionDetails?.optimization?.claimed === true
+                    ? 'Semantic AST & route slicing pruned unaffected test families to optimize sandbox execution.'
+                    : 'No pruning claimed — every available trusted test family was selected and executed.'}
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '8px' }}>
                   {Object.entries((testSelection.test_selection || testSelection) as Record<string, any>).map(([stem, info]) => {

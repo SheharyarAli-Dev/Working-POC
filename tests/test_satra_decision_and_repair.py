@@ -136,7 +136,7 @@ def test_rts_safe_pruning_evidence_model(monkeypatch, tmp_path):
     # Mock run_contract_test to simulate execution of selected test
     executed_stems = []
 
-    def mock_run_contract_test(worktree_dir, test_rel, out_dir, timeout=60):
+    def mock_run_contract_test(worktree_dir, test_rel, out_dir, timeout=60, **_kwargs):
         stem = Path(test_rel).stem
         executed_stems.append(stem)
         return {
@@ -220,7 +220,7 @@ def test_trusted_suite_empty_selection_cannot_satisfy_verification(tmp_path):
 
 
 def test_trusted_suite_failed_selected_test_blocks_assurance(monkeypatch, tmp_path):
-    def mock_run_contract_failing(worktree_dir, test_rel, out_dir, timeout=60):
+    def mock_run_contract_failing(worktree_dir, test_rel, out_dir, timeout=60, **_kwargs):
         return {
             "verdict": "VIOLATED",
             "reason": "Security obligation violated by target candidate code",

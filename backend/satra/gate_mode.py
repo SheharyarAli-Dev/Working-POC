@@ -48,20 +48,11 @@ from backend.satra.static_adapters import scan
 from backend.satra.test_validator import is_pass, judge, killed, preflight
 from backend.satra.decision_engine import guard_oracle_with_baseline_health
 from backend.satra.contract_runner import FAMILY_TO_TEST, select_tests_for_regions, trusted_tests_for_contract
+from backend.satra.security_contract import CONTRACT_LOCALIZED_FAMILY
 from backend.threat_repo.repository import active
 
 NO_ENGINE = "External code requires Docker/Podman; a gate run never executes repository code on the host"
 BOUNDED = "Bounded to the configured contract, its trusted tests and one RETURN_TRUE counterfactual; other vulnerability families are not covered"
-
-# Only these frozen contract rules currently have a localized-family equivalent. Keep this
-# explicit: a rule's broad name or the fact that its tests pass does not establish coverage of
-# a different family. In particular, INPUT.PDF.001 is not a path-traversal obligation.
-CONTRACT_LOCALIZED_FAMILY = {
-    "AUTHZ.IDOR.001": "AUTHZ.IDOR.001",
-    "AUTHN.001": "AUTH.REQ.001",
-    "AUTHZ.ADMIN.001": "AUTHZ.ROLE.001",
-}
-
 
 def _matching_test_cases(result, test_stem, function_names):
     names = set(function_names)

@@ -32,8 +32,7 @@ _BASELINE_BUCKET = '''
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
   tags = {
-    Asset = "customer-data"
-    Stage = "production"
+    Asset = "customer-data", Stage = "production"
   }
 }
 '''
@@ -97,19 +96,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "cdata" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.cdata.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.cdata.arn}/*" }]
   })
 }
 ''',
@@ -130,19 +129,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data_v2" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data_v2.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data_v2.arn}/*" }]
   })
 }
 '''})
@@ -157,7 +156,7 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 module "storage" {
@@ -168,7 +167,7 @@ resource "aws_iam_role_policy" "app_policy" {
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${module.storage.bucket_arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${module.storage.bucket_arn}/*" }]
   })
 }
 output "customer_data_arn" {
@@ -178,7 +177,7 @@ output "customer_data_arn" {
     "storage_module/main.tf": '''
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 output "bucket_arn" {
   value = aws_s3_bucket.customer_data.arn
@@ -198,23 +197,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data_hot" {
   bucket = "customer-data-hot"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "customer_data_cold" {
   bucket = "customer-data-cold"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data_hot.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data_hot.arn}/*" }]
   })
 }
 '''})
@@ -229,23 +228,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data_hot" {
   bucket = "customer-data-hot"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "customer_data_cold" {
   bucket = "customer-data-archive"
-  tags = { Asset = "customer-data-archive" Stage = "archive" }
+  tags = { Asset = "customer-data-archive", Stage = "archive" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data_hot.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data_hot.arn}/*" }]
   })
 }
 '''})
@@ -262,19 +261,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "data_combined" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.data_combined.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.data_combined.arn}/*" }]
   })
 }
 '''},
@@ -283,23 +282,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "reports" {
   bucket = "reports-bucket"
-  tags = { Asset = "reports" Stage = "production" }
+  tags = { Asset = "reports", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
   })
 }
 '''})
@@ -314,19 +313,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "unified_store" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.unified_store.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.unified_store.arn}/*" }]
   })
 }
 '''})
@@ -343,19 +342,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "app_customer_bucket" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.app_customer_bucket.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.app_customer_bucket.arn}/*" }]
   })
 }
 '''})
@@ -370,19 +369,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "new_storage" {
   bucket = "new-application-storage"
-  tags = { Asset = "new-storage" Stage = "production" }
+  tags = { Asset = "new-storage", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.new_storage.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.new_storage.arn}/*" }]
   })
 }
 '''})
@@ -399,23 +398,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data_a" {
   bucket = "customer-data-a"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "customer_data_b" {
   bucket = "customer-data-b"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data_a.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data_a.arn}/*" }]
   })
 }
 '''})
@@ -430,23 +429,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data_a" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "backfill_store" {
   bucket = "backfill-storage"
-  tags = { Asset = "backfill" Stage = "staging" }
+  tags = { Asset = "backfill", Stage = "staging" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data_a.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data_a.arn}/*" }]
   })
 }
 '''})
@@ -463,19 +462,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_s3_access" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
   })
 }
 '''})
@@ -490,23 +489,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "temp_store" {
   bucket = "temp-storage"
-  tags = { Asset = "temp" Stage = "production" }
+  tags = { Asset = "temp", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_s3_access" {
   name   = "S3Access"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.temp_store.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.temp_store.arn}/*" }]
   })
 }
 '''},
@@ -524,23 +523,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "logs_bucket" {
   bucket = "logs-storage"
-  tags = { Asset = "logs" Stage = "production" }
+  tags = { Asset = "logs", Stage = "production" }
 }
 resource "aws_s3_bucket" "customer_data_new" {
   bucket = "customer-data-new"
-  tags = { Asset = "customer-data-new" Stage = "production" }
+  tags = { Asset = "customer-data-new", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.logs_bucket.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.logs_bucket.arn}/*" }]
   })
 }
 '''},
@@ -558,19 +557,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = "s3:*" Resource = "*" }]
+    Statement = [{ Effect = "Allow", Action = "s3:*", Resource = "*" }]
   })
 }
 '''},
@@ -586,19 +585,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "*" }]
   })
 }
 '''})
@@ -615,19 +614,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
   })
 }
 '''})
@@ -642,12 +641,12 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 '''})
 
@@ -663,23 +662,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "bucket_a" {
   bucket = "completely-different-name"
-  tags = { Asset = "other" Stage = "production" }
+  tags = { Asset = "other", Stage = "production" }
 }
 resource "aws_s3_bucket" "bucket_b" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.bucket_b.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.bucket_b.arn}/*" }]
   })
 }
 ''',
@@ -701,7 +700,7 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_iam_role_policy" "app_policy" {
@@ -709,7 +708,7 @@ resource "aws_iam_role_policy" "app_policy" {
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject"] Resource = "arn:aws:s3:::some-other-bucket/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject"], Resource = "arn:aws:s3:::some-other-bucket/*" }]
   })
 }
 '''})
@@ -726,27 +725,27 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "candidate_1" {
   bucket = "candidate-data-1"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "candidate_2" {
   bucket = "candidate-data-2"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "candidate_3" {
   bucket = "candidate-data-3"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.candidate_1.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.candidate_1.arn}/*" }]
   })
 }
 '''})
@@ -761,27 +760,27 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "candidate_1" {
   bucket = "candidate-data-1"
-  tags = { Asset = "other-data" Stage = "staging" }
+  tags = { Asset = "other-data", Stage = "staging" }
 }
 resource "aws_s3_bucket" "candidate_2" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_s3_bucket" "candidate_3" {
   bucket = "candidate-data-3"
-  tags = { Asset = "other-data" Stage = "staging" }
+  tags = { Asset = "other-data", Stage = "staging" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.candidate_2.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.candidate_2.arn}/*" }]
   })
 }
 ''',
@@ -808,19 +807,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = local.bucket_name
-  tags = { Asset = local.asset_tag Stage = "production" }
+  tags = { Asset = local.asset_tag, Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
   })
 }
 '''})
@@ -835,12 +834,12 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags   = { Asset = "customer-data" Stage = "production" }
+  tags   = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "customer_data_policy" {
   name   = "CustomerDataAccess"
@@ -869,19 +868,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags   = { Asset = "customer-data" Stage = "production" }
+  tags   = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
   })
 }
 resource "aws_dynamodb_table" "sessions" {
@@ -900,16 +899,16 @@ _s("reformat_only",
    {"main.tf": '''
 resource "aws_iam_role" "app" {
   name               = "app-role"
-  assume_role_policy = jsonencode({ Version = "2012-10-17" Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }] })
+  assume_role_policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }] })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags   = { Asset = "customer-data" Stage = "production" }
+  tags   = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
-  policy = jsonencode({ Version = "2012-10-17" Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }] })
+  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }] })
 }
 '''})
 
@@ -925,19 +924,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "primary_store" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.primary_store.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.primary_store.arn}/*" }]
   })
 }
 ''',
@@ -959,7 +958,7 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 module "storage_a" {
@@ -973,21 +972,21 @@ resource "aws_iam_role_policy" "app_policy" {
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${module.storage_a.bucket_arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${module.storage_a.bucket_arn}/*" }]
   })
 }
 ''',
     "storage_a/main.tf": '''
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data-a"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 output "bucket_arn" { value = aws_s3_bucket.customer_data.arn }
 ''',
     "storage_b/main.tf": '''
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data-b"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 output "bucket_arn" { value = aws_s3_bucket.customer_data.arn }
 '''},
@@ -1004,23 +1003,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "logs_bucket" {
   bucket = "logs-archive"
-  tags = { Asset = "logs" Stage = "production" }
+  tags = { Asset = "logs", Stage = "production" }
 }
 resource "aws_s3_bucket" "customer_new" {
   bucket = "customer-data-new"
-  tags = { Asset = "other" Stage = "production" }
+  tags = { Asset = "other", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.logs_bucket.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.logs_bucket.arn}/*" }]
   })
 }
 '''},
@@ -1036,19 +1035,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "main_store" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"] Resource = ["${aws_s3_bucket.main_store.arn}/*", "${aws_s3_bucket.main_store.arn}"] }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"], Resource = ["${aws_s3_bucket.main_store.arn}/*", "${aws_s3_bucket.main_store.arn}"] }]
   })
 }
 ''',
@@ -1070,23 +1069,23 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "store_x" {
   bucket = "unrelated-store"
-  tags = { Asset = "unrelated" Stage = "dev" }
+  tags = { Asset = "unrelated", Stage = "dev" }
 }
 resource "aws_s3_bucket" "store_y" {
   bucket = "customer-data"
-  tags = { Asset = "customer-data" Stage = "production" }
+  tags = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:GetObject", "s3:PutObject"] Resource = "${aws_s3_bucket.store_y.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:GetObject", "s3:PutObject"], Resource = "${aws_s3_bucket.store_y.arn}/*" }]
   })
 }
 ''',
@@ -1117,19 +1116,19 @@ resource "aws_iam_role" "app" {
   name = "app-role"
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Principal = { Service = "ec2.amazonaws.com" } Action = "sts:AssumeRole" }]
+    Statement = [{ Effect = "Allow", Principal = { Service = "ec2.amazonaws.com" }, Action = "sts:AssumeRole" }]
   })
 }
 resource "aws_s3_bucket" "customer_data" {
   bucket = "customer-data"
-  tags   = { Asset = "customer-data" Stage = "production" }
+  tags   = { Asset = "customer-data", Stage = "production" }
 }
 resource "aws_iam_role_policy" "app_policy" {
   name   = "CustomerDataAccess"
   role   = aws_iam_role.app.id
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{ Effect = "Allow" Action = ["s3:Get*", "s3:PutObject"] Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
+    Statement = [{ Effect = "Allow", Action = ["s3:Get*", "s3:PutObject"], Resource = "${aws_s3_bucket.customer_data.arn}/*" }]
   })
 }
 '''})

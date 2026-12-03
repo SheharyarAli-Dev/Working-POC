@@ -356,7 +356,7 @@ def test_legacy_contract_runner_uses_required_seccomp_profile(tmp_path, monkeypa
     captured = {}
 
     def fake_run(command, **kwargs):
-        captured["command"] = command
+        captured.setdefault("command", command)
         (output / "junit.xml").write_text('<testsuites><testsuite><testcase classname="trusted" name="test_auth"/></testsuite></testsuites>')
         return CompletedProcess(command, 0, "", "")
 

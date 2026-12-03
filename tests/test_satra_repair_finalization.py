@@ -13,8 +13,11 @@ from backend.satra import live_pipeline
 def _result(*, passed=2, failed=0, available=True, exit_code=None, reason=None):
     if exit_code is None:
         exit_code = 0 if available and failed == 0 else 1 if available else None
+    verdict = "SATISFIED" if available and failed == 0 else "VIOLATED" if available else "INCONCLUSIVE"
     return {"available": available, "exit_code": exit_code, "passed": passed, "failed": failed,
-            "errors": 0, "skipped": 0, "reason": reason, "backend": "temporary-test-boundary"}
+            "errors": 0, "skipped": 0, "reason": reason, "backend": "temporary-test-boundary",
+            "families": {"test_authz_idor": {"verdict": verdict, "status": verdict,
+                                             "pruned": False, "passed": passed, "failed": failed}}}
 
 
 def _run_pipeline(tmp_path, monkeypatch, post_candidate, post_repeat, post_oracle=None, inconsistent_repair=False):
@@ -45,8 +48,13 @@ def _run_pipeline(tmp_path, monkeypatch, post_candidate, post_repeat, post_oracl
         "diff": "security change"})
     monkeypatch.setattr(live_pipeline, "verify_manifest", lambda: {"valid": True})
     monkeypatch.setattr(live_pipeline, "derive_contracts_for_regions", lambda _regions: [contract])
-    monkeypatch.setattr(live_pipeline, "select_tests_for_regions", lambda _regions: (
-        {"test_authz_idor"}, {"test_authz_idor": {"selected": True, "reason": "localized IDOR"}}))
+    def select(_regions, **_kwargs):
+        return ({"test_authz_idor"},
+                {"test_authz_idor": {"selected": True, "reason": "localized IDOR"}},
+                {"selected_tests": ["test_authz_idor"], "pruned_tests": [],
+                 "fallback": False, "reason": "localized IDOR"})
+
+    monkeypatch.setattr(live_pipeline, "select_tests_for_regions", select)
 
     async def no_ollama(*_args, **_kwargs):
         return {"called": False, "accepted_tests": [], "candidates": []}
@@ -74,7 +82,7 @@ def _run_pipeline(tmp_path, monkeypatch, post_candidate, post_repeat, post_oracl
     }
     calls = []
 
-    def trusted_suite(_root, output, _families):
+    def trusted_suite(_root, output, _families, **_kwargs):
         label = Path(output).name
         calls.append(label)
         return dict(results[label])
