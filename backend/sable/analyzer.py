@@ -53,7 +53,9 @@ def _evaluate(context,emit,knowledge,cfg,baseline_dir,candidate_dir):
     if not b['resources']:
         return 'UNKNOWN',{**details,'reason':'No trusted baseline boundary: the registered continuity obligation cannot be verified'},['Trusted SABLE baseline missing or empty']
     if details['parse_errors'] or asset not in b['resources'] or role not in b['resources']:
-        return 'UNKNOWN',{**details,'reason':'Baseline authority or HCL parsing is incomplete'},details['parse_errors'] or ['Baseline authority missing']
+        reason = ('Terraform JSON/override semantics are unsupported: ' + '; '.join(details['parse_errors'])
+                  if details['parse_errors'] else 'Baseline authority or HCL parsing is incomplete')
+        return 'UNKNOWN',{**details,'reason':reason},details['parse_errors'] or ['Baseline authority missing']
     base=evaluate(b,role,asset,actions);details['baseline_verification']=base
     if not base['known'] or not base['holds']:return 'UNKNOWN',{**details,'reason':'Baseline least-privilege obligation is not independently verified'},['Unverified baseline']
     # Identify the same protected asset before evaluating candidate permissions.

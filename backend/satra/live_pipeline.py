@@ -17,7 +17,7 @@ from backend.satra.test_validator import (
     judge_counterfactual_oracles, run_tests_in_worktree, validate_generated_test,
 )
 from backend.satra.counterfactuals import mutate_candidate_worktree
-from backend.satra.decision_engine import DecisionEngine
+from backend.satra.decision_engine import DecisionEngine, guard_oracle_with_baseline_health
 from backend.satra.ollama_adapter import OllamaClient
 from backend.satra.repair import propose
 from backend.satra.repair_inline import restore_inline_ownership_guard
@@ -38,6 +38,23 @@ def _suite_label(res):
         return "NOT_RUN (0 executed, %d pruned)" % res.get("skipped", 0)
     verdict = "PASS" if (res.get("exit_code") == 0 and res.get("passed", 0) > 0) else "FAIL"
     return "%s (%d passed, %d failed, %d errors)" % (verdict, res.get("passed", 0), res.get("failed", 0), res.get("errors", 0))
+
+
+def _suite_verified(res):
+    """A repair check is complete only when a real selected suite ran and exited cleanly."""
+    return bool(res and res.get("available") and res.get("exit_code") == 0
+                and res.get("passed", 0) > 0 and res.get("failed", 0) == 0
+                and res.get("errors", 0) == 0)
+
+
+def _oracle_record(verdict):
+    kill_matrix = verdict.get("kill_matrix") or {}
+    return guard_oracle_with_baseline_health(
+        {"accepted": verdict.get("verdict") == "PRESERVED_WITHIN_MODEL",
+         "valid_counterfactual": bool(kill_matrix.get("baseline_healthy")),
+         "diagnosis": verdict.get("verdict", "INCONCLUSIVE"),
+         "reason": verdict.get("reason", "Counterfactual verification did not return a result")},
+        bool(kill_matrix.get("baseline_healthy")), verdict.get("reason"))
 
 
 def _as_result(raw):
@@ -121,7 +138,8 @@ async def _ollama_stage(run_id, publish, settings, contracts, regions, handle, m
         await client.client.aclose()
 
 
-async def _repair_stage(run_id, publish, contracts, handle, attempt_budget, target_families=None):
+async def _repair_stage(run_id, publish, contracts, handle, attempt_budget, target_families=None,
+                        additional_tests=None):
     """Bounded deterministic repair. A patch is only reported if the sandbox re-verifies it."""
     if handle["root_commit"] or not any(c["source_of_authority"]["policy_rule_id"] for c in contracts):
         return None
@@ -137,13 +155,59 @@ async def _repair_stage(run_id, publish, contracts, handle, attempt_budget, targ
         if not changed:
             return None
         diff = _tree_diff(handle["candidate"], patched, changed)
-        reverify = await asyncio.to_thread(trusted_suite, patched, Path(tmp) / "out", target_families)
-        ok = bool(reverify.get("available") and reverify.get("exit_code") == 0)
+        async def verify(label):
+            try:
+                return await asyncio.to_thread(trusted_suite, patched, Path(tmp) / label, target_families)
+            except Exception as exc:
+                return {"available": False, "exit_code": None, "passed": 0, "failed": 0, "errors": 0,
+                        "reason": "%s: %s" % (type(exc).__name__, exc), "backend": "none"}
+
+        post_candidate = await verify("post-repair-candidate")
+        post_repeat = await verify("post-repair-repeat")
+        post_generated = []
+        for index, source in enumerate(additional_tests or [], 1):
+            try:
+                with tempfile.TemporaryDirectory(prefix="satra-repair-generated-") as generated_tmp:
+                    generated_candidate = _with_test(patched, generated_tmp, source)
+                    raw_result = await asyncio.to_thread(run_tests_in_worktree, generated_candidate, [GENERATED_TEST])
+                    post_generated.append(_as_result(raw_result))
+            except Exception as exc:
+                post_generated.append({"available": False, "exit_code": None, "passed": 0, "failed": 0,
+                                       "errors": 0, "reason": "%s: %s" % (type(exc).__name__, exc),
+                                       "backend": "none"})
+        try:
+            raw_oracle = await asyncio.to_thread(judge_counterfactual_oracles, handle["baseline"], patched)
+            post_oracle = _oracle_record(raw_oracle)
+            oracle_evidence = {"verdict": raw_oracle.get("verdict"),
+                               "reason": raw_oracle.get("reason"),
+                               "kill_matrix": raw_oracle.get("kill_matrix")}
+        except Exception as exc:
+            post_oracle = {"accepted": False, "valid_counterfactual": False, "diagnosis": "INCONCLUSIVE",
+                           "reason": "Post-repair counterfactual verification unavailable: %s: %s" %
+                                    (type(exc).__name__, exc)}
+            oracle_evidence = {"verdict": "INCONCLUSIVE", "reason": post_oracle["reason"], "kill_matrix": None}
+        verified = (_suite_verified(post_candidate) and _suite_verified(post_repeat)
+                    and all(_suite_verified(result) for result in post_generated)
+                    and post_oracle.get("accepted") is True and post_oracle.get("valid_counterfactual") is True)
+        verification_issues = []
+        if not _suite_verified(post_candidate):
+            verification_issues.append("post-repair candidate suite did not pass: " + _suite_label(post_candidate))
+        if not _suite_verified(post_repeat):
+            verification_issues.append("post-repair repeat suite did not pass: " + _suite_label(post_repeat))
+        for index, result in enumerate(post_generated, 1):
+            if not _suite_verified(result):
+                verification_issues.append("post-repair generated test %d did not pass: %s" % (index, _suite_label(result)))
+        if not (post_oracle.get("accepted") and post_oracle.get("valid_counterfactual")):
+            verification_issues.append("post-repair counterfactual was not verified: " + post_oracle.get("reason", "unavailable"))
+        reverify = {"candidate": post_candidate, "repeat": post_repeat, "generated_tests": post_generated,
+                    "oracle": post_oracle,
+                    "oracle_evidence": oracle_evidence, "verified": verified, "issues": verification_issues}
         payload = {"label": "untrusted candidate", "target_file": changed[0], "patch_diff": diff,
-                   "retry_attempt": 1, "max_retries": attempt_budget, "reverified_in_sandbox": ok,
-                   "reverify_result": _suite_label(reverify)}
+                   "retry_attempt": 1, "max_retries": attempt_budget, "reverified_in_sandbox": verified,
+                   "reverify_result": _suite_label(post_candidate), "reverification": reverify,
+                   "verification_reason": "; ".join(verification_issues) if verification_issues else None}
         publish(run_id, "repair_proposed", payload)
-        return payload if ok else {**payload, "failed": True}
+        return payload if verified else {**payload, "failed": True}
 
 
 async def run_live_pipeline(run_id, commit_sha, publish, store_evidence, store_proof):
@@ -204,9 +268,11 @@ async def run_live_pipeline(run_id, commit_sha, publish, store_evidence, store_p
         if not handle["root_commit"]:
             verdict = await asyncio.to_thread(judge_counterfactual_oracles, handle["baseline"], handle["candidate"])
             km = verdict["kill_matrix"]
-            oracle = {"accepted": verdict["verdict"] == "PRESERVED_WITHIN_MODEL",
-                      "valid_counterfactual": bool(km["baseline_healthy"]),
-                      "diagnosis": verdict["verdict"], "reason": verdict["reason"]}
+            oracle = guard_oracle_with_baseline_health(
+                {"accepted": verdict["verdict"] == "PRESERVED_WITHIN_MODEL",
+                 "valid_counterfactual": bool(km["baseline_healthy"]),
+                 "diagnosis": verdict["verdict"], "reason": verdict["reason"]},
+                bool(km["baseline_healthy"]), verdict["reason"])
         publish(run_id, "sandbox_comparison", {
             "baseline": {"trusted_security_tests": _suite_label(base_res), "functional_suite": _suite_label(base_res),
                          "health_boot": "n/a", "oracle_mutation_score": "n/a"},
@@ -221,24 +287,34 @@ async def run_live_pipeline(run_id, commit_sha, publish, store_evidence, store_p
             publish(run_id, "ollama_skipped", {"reason": "No security contract; nothing to generate", "calls_count": 0, "tokens": 0})
 
         rule_id = contracts[0]["source_of_authority"]["policy_rule_id"] if contracts else None
-        evaluation = DecisionEngine().evaluate_gates({
+        decision_context = {
             "allowlist_valid": True, "manifest_valid": manifest["valid"],
             "ast_localized": bool(regions), "regions": regions,
             "contract": {"rule_id": rule_id} if rule_id else None,
             "baseline_execution": cand_res if handle["root_commit"] else base_res,
             "candidate_execution": cand_res,
-            "oracle": oracle, "repeat_execution": repeat_res})
-        decision = VERDICT_TO_UI[evaluation["final_verdict"]]
-        reason = oracle["reason"] if decision != "ACCEPTED" else "All 7 gates passed on executed evidence"
+            "oracle": oracle, "repeat_execution": repeat_res}
 
         generated_failed = False
+        generated_executions = []
         for source in adaptive["accepted_tests"]:
             with tempfile.TemporaryDirectory(prefix="satra-gencand-") as tmp:
                 cand = _with_test(handle["candidate"], tmp, source)
                 res = _as_result(await asyncio.to_thread(run_tests_in_worktree, cand, [GENERATED_TEST]))
+                generated_executions.append(res)
                 generated_failed = generated_failed or res["exit_code"] != 0
-        if generated_failed and decision == "ACCEPTED":
-            decision, reason = "REJECTED", "An independently validated Ollama-generated test fails on the candidate"
+        if generated_executions:
+            decision_context["additional_candidate_executions"] = generated_executions
+        evaluation = DecisionEngine().evaluate_gates(decision_context)
+        decision = VERDICT_TO_UI[evaluation["final_verdict"]]
+        reason = oracle["reason"] if decision != "ACCEPTED" else "All 7 gates passed on executed evidence"
+        if generated_failed and decision != "ACCEPTED":
+            reason = "An independently validated Ollama-generated test failed or was unavailable on the candidate"
+        pre_repair_evaluation = evaluation
+        pre_repair_decision = decision
+        pre_repair_executions = {"baseline": base_res, "candidate": cand_res, "repeat": repeat_res,
+                                 "generated_tests": generated_executions}
+        post_repair_executions = None
 
         findings = []
         if generated_failed:
@@ -252,19 +328,69 @@ async def run_live_pipeline(run_id, commit_sha, publish, store_evidence, store_p
         if oracle["diagnosis"] == "ORACLE_WEAKENED":
             findings.append({"id": "FIND-ORACLE", "classification": "Test weakness", "family": "Security Oracle Mutation",
                              "file": "tests/test_security.py", "message": oracle["reason"], "confidence": "Counterfactual executed"})
+        pre_repair_findings = list(findings)
         publish(run_id, "findings_correlated", {"findings": findings})
 
         repair = None
         if decision != "ACCEPTED" and findings:
             publish(run_id, "step_change", {"step": "repair", "name": "Bounded Repair Synthesis",
                                             "detail": "Deterministic repair, re-verified in sandbox before display"})
-            repair = await _repair_stage(run_id, publish, contracts, handle, settings.repair_budget, selected_stems)
-            if repair and repair.get("reverified_in_sandbox"):
-                decision = "ACCEPTED"
-                reason = "Target security defect removed by bounded AST repair and re-verified cleanly in sandbox."
-                for gid in evaluation["gate_results"]:
-                    evaluation["gate_results"][gid]["passed"] = True
-                evaluation["gates_passed"] = evaluation["gates_total"]
+            repair = await _repair_stage(run_id, publish, contracts, handle, settings.repair_budget,
+                                         selected_stems, adaptive["accepted_tests"])
+            if repair:
+                verification = repair.get("reverification") or {}
+                post_candidate = verification.get("candidate") or {
+                    "available": False, "exit_code": None, "passed": 0, "failed": 0, "errors": 0,
+                    "reason": "post-repair candidate evidence unavailable", "backend": "none"}
+                post_repeat = verification.get("repeat") or {
+                    "available": False, "exit_code": None, "passed": 0, "failed": 0, "errors": 0,
+                    "reason": "post-repair repeat evidence unavailable", "backend": "none"}
+                post_oracle = verification.get("oracle") or {
+                    "accepted": False, "valid_counterfactual": False, "diagnosis": "INCONCLUSIVE",
+                    "reason": "post-repair counterfactual evidence unavailable"}
+                post_generated = verification.get("generated_tests") or []
+                evidence_verified = (_suite_verified(post_candidate) and _suite_verified(post_repeat)
+                                     and all(_suite_verified(result) for result in post_generated)
+                                     and post_oracle.get("accepted") is True
+                                     and post_oracle.get("valid_counterfactual") is True)
+                declared_verification = (repair.get("reverified_in_sandbox"), verification.get("verified"))
+                if any(value is not evidence_verified for value in declared_verification):
+                    mismatch = "Repair verification status disagrees with the recorded post-repair executions/oracle"
+                    verification.setdefault("issues", []).append(mismatch)
+                    repair["verification_reason"] = "; ".join(verification["issues"])
+                    repair["reverified_in_sandbox"] = False
+                    verification["verified"] = False
+                    post_oracle = {**post_oracle, "accepted": False, "valid_counterfactual": False,
+                                   "diagnosis": "INCONCLUSIVE", "reason": mismatch}
+                post_repair_executions = {"candidate": post_candidate, "repeat": post_repeat,
+                                          "generated_tests": post_generated}
+                evaluation = DecisionEngine().evaluate_gates({
+                    "allowlist_valid": True, "manifest_valid": manifest["valid"],
+                    "ast_localized": bool(regions), "regions": regions,
+                    "contract": {"rule_id": rule_id} if rule_id else None,
+                    "baseline_execution": base_res, "candidate_execution": post_candidate,
+                    "additional_candidate_executions": post_generated,
+                    "oracle": post_oracle, "repeat_execution": post_repeat})
+                repair["reverification"]["evaluation"] = evaluation
+                repair["final_evaluation_verdict"] = evaluation["final_verdict"]
+                oracle = post_oracle
+                cand_res, repeat_res = post_candidate, post_repeat
+                decision = VERDICT_TO_UI[evaluation["final_verdict"]]
+                if decision == "ACCEPTED":
+                    findings = []
+                    reason = "Target security defect removed; post-repair candidate, repeat and counterfactual verification passed."
+                else:
+                    reason = repair.get("verification_reason") or next(
+                        (gate["detail"] for gate in evaluation["gate_results"].values() if not gate["passed"]),
+                        "Post-repair verification did not satisfy all SATRA gates")
+                publish(run_id, "repair_verification_completed", {
+                    "reverified_in_sandbox": repair.get("reverified_in_sandbox", False),
+                    "decision": decision, "final_verdict": evaluation["final_verdict"],
+                    "candidate": {k: post_candidate.get(k) for k in ("available", "exit_code", "passed", "failed", "errors", "reason")},
+                    "repeat": {k: post_repeat.get(k) for k in ("available", "exit_code", "passed", "failed", "errors", "reason")},
+                    "generated_tests": [{k: result.get(k) for k in ("available", "exit_code", "passed", "failed", "errors", "reason")}
+                                        for result in post_generated],
+                    "oracle": post_oracle})
 
         gates = []
         for idx, (gid, g) in enumerate(evaluation["gate_results"].items(), 1):
@@ -275,7 +401,8 @@ async def run_live_pipeline(run_id, commit_sha, publish, store_evidence, store_p
         publish(run_id, "sandbox_lifecycle", {"lifecycle": "completed"})
 
         publish(run_id, "decision_computed", {
-            "decision": decision, "reason": reason,
+            "decision": decision, "gate_passed": decision == "ACCEPTED",
+            "final_verdict": evaluation["final_verdict"], "reason": reason,
             "honesty_wording": "evidence gate passed within the tested security model" if decision == "ACCEPTED" else "gates failed or evidence unavailable",
             "passed_gates_count": evaluation["gates_passed"], "total_gates_count": evaluation["gates_total"],
             "can_retry": False, "retry_attempt": 1})
@@ -302,18 +429,29 @@ async def run_live_pipeline(run_id, commit_sha, publish, store_evidence, store_p
             publish(run_id, "recommit_ready", recommit_data)
 
         record = {"run_id": run_id, "simulated": False, "timestamp": time.time(), "commit": change_set["sha"],
-                  "repository": settings.target_url, "decision": decision, "decision_reason": reason, "gates": gates,
+                  "repository": settings.target_url, "decision": decision, "gate_passed": decision == "ACCEPTED",
+                  "decision_reason": reason, "gates": gates,
                   "evaluation": evaluation, "contracts": contracts, "oracle": oracle, "findings": findings,
                   "ollama": {k: v for k, v in adaptive.items() if k != "accepted_tests"},
                   "repair": repair,
+                  "pre_repair_decision": pre_repair_decision,
+                  "pre_repair_evaluation": pre_repair_evaluation,
+                  "pre_repair_findings": pre_repair_findings,
+                  "pre_repair_executions": pre_repair_executions,
+                  "post_repair_executions": post_repair_executions,
                   "recommit": recommit_data,
                   "test_selection": selection_map,
-                  "executions": {"baseline": base_res, "candidate": cand_res, "repeat": repeat_res}}
+                  "executions": {"baseline": base_res, "candidate": cand_res, "repeat": repeat_res,
+                                 "generated_tests": (post_repair_executions or {}).get("generated_tests", generated_executions)}}
         store_evidence(run_id, record)
         store_proof(run_id, {"run_id": run_id, "docker_command": "asent-sandbox:local --network none --read-only --cap-drop ALL",
                              "commit_hashes": {"baseline": change_set["base"], "candidate": change_set["sha"]},
-                             "decision": decision, "evidence_json": record})
-        publish(run_id, "run_completed", {"run_id": run_id, "decision": decision})
+                             "decision": decision, "gate_passed": decision == "ACCEPTED",
+                             "evaluation": evaluation, "executions": record["executions"],
+                             "evidence_json": record})
+        publish(run_id, "run_completed", {"run_id": run_id, "decision": decision,
+                                           "gate_passed": decision == "ACCEPTED",
+                                           "final_verdict": evaluation["final_verdict"]})
     except Exception as exc:  # surfaced honestly; never masked as a pass
         publish(run_id, "run_error", {"error": "%s: %s" % (type(exc).__name__, exc)})
     finally:

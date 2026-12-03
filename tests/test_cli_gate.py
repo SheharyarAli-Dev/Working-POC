@@ -10,6 +10,9 @@ subdirectory), head HEAD, and a base that is the repository's default branch:
 Every case is a real git repository; the decision itself comes from the unchanged `run_gate`.
 """
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -114,6 +117,23 @@ def test_explicit_base_and_head_override_the_defaults(tmp_path, capsys, monkeypa
     assert report["base"] == {"ref": first, "sha": first} and report["head"] == {"ref": second, "sha": second}
 
 
+def test_worktree_head_gates_current_changes_without_moving_head_or_index(tmp_path, capsys):
+    repo = GateRepo(tmp_path / "repo")
+    base = repo.commit({".asent/config.json": NO_MODULES, "README.md": "base\n"})
+    (repo.root / "README.md").write_text("candidate\n")
+    (repo.root / "new.txt").write_text("untracked candidate\n")
+    head_before = git(repo.root, "rev-parse", "HEAD")
+    index_before = git(repo.root, "write-tree")
+
+    _, report = gate_json(capsys, "--repository", str(repo.root), "--base", base, "--head", "WORKTREE",
+                          "--output-dir", str(tmp_path / "out"))
+
+    assert report["head"]["ref"] == "WORKTREE"
+    assert report["head"]["sha"] != head_before
+    assert git(repo.root, "rev-parse", "HEAD") == head_before
+    assert git(repo.root, "write-tree") == index_before
+
+
 def test_outside_a_git_repository_is_review(tmp_path, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     code, report = gate_json(capsys)
@@ -139,6 +159,84 @@ def test_gate_json_prints_exactly_the_written_report(tmp_path, capsys):
                               "--output-dir", str(tmp_path / "out"))
     assert printed == json.loads((tmp_path / "out/asent-report.json").read_text())
     assert code == printed["exit_code"]
+
+
+def test_runtime_dir_gate_is_visible_through_dashboard_api_without_cleaning_store(tmp_path):
+    """The CLI and FastAPI service read/write the same configured runtime database."""
+    import textwrap
+
+    from backend.config import ROOT
+
+    infra_root = ROOT / "demo_project/InvoiceHub/infra"
+    infra = {f"infra/{path.relative_to(infra_root).as_posix()}": path.read_text()
+             for path in infra_root.rglob("*.tf")}
+    obligations = json.dumps({"obligations": [{"id": "invoice-data", "principal": "aws_iam_role.app",
+                                                "protected_asset": "aws_s3_bucket.invoice_data",
+                                                "actions": ["s3:GetObject", "s3:PutObject"]}]})
+    repo = GateRepo(tmp_path / "repo")
+    base = repo.commit({**infra, ".asent/config.json": config(SABLE={"enabled": True},
+                                                               CAVR={"enabled": False, "reason": "not used"},
+                                                               SATRA={"enabled": False, "reason": "not used"}),
+                        ".asent/sable/obligations.json": obligations})
+    runtime, output = tmp_path / "shared-runtime", tmp_path / "out"
+    script = textwrap.dedent("""
+        import contextlib, io, json, os
+        from pathlib import Path
+        from fastapi.testclient import TestClient
+        from backend import cli
+        from backend.gate import runner
+        from backend.main import app, service as api_service
+        from backend.orchestrator.run_context import RunContext
+
+        runtime = Path(os.environ['ASENT_DATA']).resolve()
+        assert api_service.store.path == runtime / 'asent.sqlite3'
+        existing = RunContext(run_id='api-active-run', lifecycle='ANALYZING')
+        api_service.store.save_run(existing)
+
+        created = []
+        original_mkdtemp = runner.tempfile.mkdtemp
+        def record_gate_temp(*args, **kwargs):
+            value = original_mkdtemp(*args, **kwargs)
+            if kwargs.get('prefix') == 'asent-gate-':
+                created.append(Path(value))
+            return value
+        runner.tempfile.mkdtemp = record_gate_temp
+
+        output = io.StringIO()
+        args = ['gate', '--json', '--repository', os.environ['GATE_REPOSITORY'],
+                '--base', os.environ['GATE_BASE'], '--head', os.environ['GATE_BASE'],
+                '--output-dir', os.environ['GATE_OUTPUT'], '--runtime-dir', str(runtime)]
+        with contextlib.redirect_stdout(output):
+            code = cli.main(args)
+        report = json.loads(output.getvalue())
+        report_file = Path(os.environ['GATE_OUTPUT']) / 'asent-report.json'
+        assert json.loads(report_file.read_text()) == report
+        assert report['data_dir'] == str(runtime)
+        assert code == report['exit_code'] == 0, report['reasons']
+        assert created == []  # shared persistence does not use a system temporary work directory
+        assert (runtime / 'asent.sqlite3').is_file()
+        assert not any((runtime / 'exports').iterdir())
+        assert api_service.store.run('api-active-run').lifecycle == 'ANALYZING'
+
+        with TestClient(app, base_url='http://127.0.0.1') as client:
+            runs = client.get('/api/runs').raise_for_status().json()
+            assert runs[0]['run_id'] == report['run_id']
+            evidence = client.get(f"/api/runs/{report['run_id']}/evidence").raise_for_status().json()
+            assert any(item['analyzer'] == 'SABLE' and item['integrity_valid'] for item in evidence)
+            events = client.get(f"/api/runs/{report['run_id']}/events").raise_for_status().json()
+            assert any(event['kind'] == 'final_gate.changed' and event['data']['decision'] == 'ACCEPT'
+                       for event in events)
+            api_report = client.get(f"/api/runs/{report['run_id']}/report").raise_for_status().json()
+            assert api_report['run']['final_decision'] == report['decision']
+            assert any(row['integrity_valid'] for row in api_report['evidence_state'])
+        print('shared API run/evidence/events/report verified')
+    """)
+    env = {**os.environ, "ASENT_DATA": str(runtime), "GATE_REPOSITORY": str(repo.root),
+           "GATE_BASE": base, "GATE_OUTPUT": str(output)}
+    result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "shared API run/evidence/events/report verified" in result.stdout
 
 
 def test_gate_text_output_names_the_chosen_base(tmp_path, capsys, monkeypatch):

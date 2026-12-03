@@ -192,6 +192,20 @@ def hook_command(args):
         from backend.cavr.local_run import clean_git_environment
         clean_git_environment()
         return agent_hook.main(getattr(sys.stdin,'buffer',sys.stdin),sys.stdout,sys.stderr)
+    if args.hook_action=='codex-stop':
+        from backend.integrations.codex_hook import stop
+        return stop()
+    if args.agent=='codex':
+        from backend.integrations.codex_hook import configure
+        repository=Path(args.repository) if args.repository else repository_top()
+        try:result=configure(repository,install=args.hook_action=='install',dry_run=args.dry_run)
+        except (ValueError,OSError,json.JSONDecodeError) as e:
+            if args.json:emit_json({'error':str(e)})
+            else:print(str(e),file=sys.stderr)
+            return 2
+        if args.json:emit_json(result)
+        else:print(f"Codex Stop hook {'installed' if args.hook_action=='install' else 'removed'}: {result['path']}" + (' (dry run)' if args.dry_run else ''))
+        return 0
     from backend.cavr.agent_hook_install import HookInstallError,install,uninstall
     repository=Path(args.repository) if args.repository else repository_top()
     try:result=(install if args.hook_action=='install' else uninstall)(repository,dry_run=args.dry_run)
@@ -213,7 +227,8 @@ def gate_command(args):
         output_dir=output_dir or repository
     output_dir=output_dir or '.'
     base,how=(args.base,'--base') if args.base is not None else default_base(repository)
-    code,report=run_gate(repository,base,args.head,output_dir,args.data_dir,args.keep_workdir)
+    code,report=run_gate(repository,base,args.head,output_dir,args.data_dir,args.keep_workdir,
+                         runtime_dir=args.runtime_dir)
     if args.json:emit_json(report);return code
     print(f"Gated {report['repository']}: base {base or 'none found'} ({how or 'no default branch'}) -> head {args.head}")
     print(f"ASENT gate: {report['decision']} (exit {code}); report: {Path(output_dir)/'asent-report.json'}; summary: {Path(output_dir)/'asent-summary.md'}")
@@ -325,20 +340,23 @@ def main(argv=None):
     p.add_argument('files',nargs='*',help='dependency files (default: every one that differs from the remote base)')
     p.add_argument('--staged',action='store_true',help='check what is staged for commit (HEAD -> index)')
     p.add_argument('--repository',help='a folder inside the repository (default: the current folder)')
-    p=sub.add_parser('hook',help='the Claude Code hook: `hook claude-code` (run by Claude Code), `hook install claude-code`, `hook uninstall`')
+    p=sub.add_parser('hook',help='agent lifecycle hooks: Claude Code package checks and Codex shared-gate checks')
     hooks=p.add_subparsers(dest='hook_action',required=True)
     hooks.add_parser('claude-code',help='answer one PreToolUse call read on stdin: exit 0 allow, 2 block (reason on stderr)')
+    hooks.add_parser('codex-stop',help='run the shared ASENT gate at Codex Stop; read the hook event JSON from stdin')
     for name in ('install','uninstall'):
-        q=hooks.add_parser(name,parents=[json_flag],help=f'{name} the hook in .claude/settings.json and .claude/hooks/')
-        q.add_argument('agent',choices=['claude-code'],**({'nargs':'?','default':'claude-code'} if name=='uninstall' else {}))
+        q=hooks.add_parser(name,parents=[json_flag],help=f'{name} an agent hook in the repository')
+        q.add_argument('agent',choices=['claude-code','codex'],**({'nargs':'?','default':'claude-code'} if name=='uninstall' else {}))
         q.add_argument('--repository',help='project top level (default: the git repository containing the current folder)')
         q.add_argument('--dry-run',action='store_true',help='show the diff, write nothing')
     p=sub.add_parser('gate',parents=[json_flag],help='decide base..head of a git repository without a server; exit 0 ACCEPT, 1 BLOCK, 2 REVIEW')
     p.add_argument('--repository',help='git repository top level (default: the repository containing the current folder)')
     p.add_argument('--base',help="base commit (default: origin/HEAD, else branch main, else master; none -> REVIEW)")
-    p.add_argument('--head',default='HEAD',help='head commit (default: HEAD)')
+    p.add_argument('--head',default='HEAD',help='head commit (default: HEAD); WORKTREE snapshots staged, unstaged and non-ignored untracked files without changing the index')
     p.add_argument('--output-dir',help='where to write asent-report.json and asent-summary.md (default: the repository top level when --repository is not given, else the current folder)')
-    p.add_argument('--data-dir',help='keep and reuse run data (verdict cache) here')
+    storage=p.add_mutually_exclusive_group()
+    storage.add_argument('--data-dir',help='keep and reuse run data (verdict cache) here')
+    storage.add_argument('--runtime-dir',help='persist this run directly in the configured ASENT runtime directory (the same store as the dashboard API)')
     p.add_argument('--keep-workdir',action='store_true',help='do not delete the temporary work directory')
     args=parser.parse_args(argv)
     if args.version:

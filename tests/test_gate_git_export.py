@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from backend.integrations import git_adapter
-from backend.integrations.git_adapter import export_commit, resolve_commit
+from backend.integrations.git_adapter import export_commit, export_worktree, resolve_commit
 
 
 def run(repo, *args):
@@ -92,6 +92,36 @@ def test_export_of_an_older_commit_ignores_the_worktree(tmp_path):
     commit(repo, {"a.txt": "new", "b.txt": "added"})
     (repo / "c.txt").write_text("uncommitted")
     assert tree(export_commit(repo, first, tmp_path / "out")) == {"a.txt": b"old"}
+
+
+def test_worktree_snapshot_includes_staged_unstaged_and_untracked_without_changing_index_or_head(tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    commit(repo, {".gitignore": "ignored.txt\n", "tracked.txt": "base"})
+    (repo / "tracked.txt").write_text("staged")
+    run(repo, "add", "tracked.txt")
+    (repo / "tracked.txt").write_text("worktree")
+    (repo / "new.txt").write_text("new")
+    (repo / "ignored.txt").write_text("ignored")
+    head_before = run(repo, "rev-parse", "HEAD")
+    index_before = run(repo, "write-tree")
+
+    snapshot = export_worktree(repo, tmp_path / "out")
+    out = tree(tmp_path / "out")
+
+    assert out == {".gitignore": b"ignored.txt\n", "tracked.txt": b"worktree", "new.txt": b"new"}
+    assert len(snapshot) == 40
+    assert run(repo, "rev-parse", "HEAD") == head_before
+    assert run(repo, "write-tree") == index_before
+
+
+def test_worktree_snapshot_refuses_symlinks_without_touching_index(tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    commit(repo, {"tracked.txt": "base"})
+    os.symlink("tracked.txt", repo / "link.txt")
+    index_before = run(repo, "write-tree")
+    with pytest.raises(ValueError, match="symlink"):
+        export_worktree(repo, tmp_path / "out")
+    assert run(repo, "write-tree") == index_before
 
 
 def test_repository_attributes_cannot_hide_or_rewrite_files(tmp_path):

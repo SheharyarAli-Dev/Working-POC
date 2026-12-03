@@ -9,6 +9,7 @@ from backend.threat_repo.satra_rules import dictionary
 from backend.satra.pytest_runner import run_pytest
 from backend.satra.counterfactuals import mutate_ownership
 from backend.satra.test_validator import preflight,is_pass,killed,judge
+from backend.satra.decision_engine import guard_oracle_with_baseline_health
 from backend.satra.static_adapters import scan
 from backend.integrations.ollama_adapter import generate_tests
 
@@ -29,7 +30,7 @@ def analyze(context,outdir,emit):
     details['static']=scan(context.path)
     executions={}
     def execute(label,path,selected='all',trusted=False):
-        result=run_pytest(path,outdir/label,selected,trusted);executions[label]=result
+        result=run_pytest(path,outdir/label,selected,trusted,seccomp=True);executions[label]=result
         emit('satra.test_result',{'label':label,**{k:v for k,v in result.items() if k not in ('stdout','stderr','tests')}})
         return result
     baseline=execute('trusted_baseline',context.baseline,trusted=True)
@@ -48,7 +49,10 @@ def analyze(context,outdir,emit):
             validation=judge(tb,tm,repeat,feasible)
             if validation['diagnosis']=='ORACLE_WEAKENED' and not killed(original_mutant):validation['diagnosis']='PRE_EXISTING_TEST_GAP'
         else:validation={'accepted':False,'diagnosis':'ORACLE_WEAKENED','reason':reason}
-        details['oracle']={**validation,'valid_counterfactual':feasible,'baseline_original_killed':killed(original_mutant),'mutant_operator':'AST replace can_access_invoice body with return True','counterfactual_scope':'ownership read + delete'}
+        baseline_summary=("baseline unavailable" if not baseline.get('available') else
+                          "%s passed, %s failed, %s errors"%(baseline.get('passed',0),baseline.get('failed',0),baseline.get('errors',0)))
+        oracle=guard_oracle_with_baseline_health(validation,is_pass(baseline),baseline_summary)
+        details['oracle']={**oracle,'valid_counterfactual':feasible,'baseline_original_killed':killed(original_mutant),'mutant_operator':'AST replace can_access_invoice body with return True','counterfactual_scope':'ownership read + delete'}
         emit('satra.counterfactual_result',details['oracle'])
         adaptive=generate_tests({'contract':details['contract'],'regions':details['regions'][:6],'diff':details['diff'][:5000]})
         details['adaptive']={k:v for k,v in adaptive.items() if k!='candidates'};details['adaptive']['validations']=[]

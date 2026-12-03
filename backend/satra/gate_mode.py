@@ -40,16 +40,115 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from backend.orchestrator.hashing import copy_tree, digest
-from backend.satra import harness_guard, project_image, pytest_runner, trusted_data
+from backend.orchestrator.hashing import copy_tree, digest, manifest, changed as changed_manifest_paths
+from backend.satra import harness_guard, isolated_runner, project_image, pytest_runner, trusted_data
 from backend.satra.counterfactuals import mutate_return_true
 from backend.satra.diff_localizer import localize
 from backend.satra.static_adapters import scan
 from backend.satra.test_validator import is_pass, judge, killed, preflight
+from backend.satra.decision_engine import guard_oracle_with_baseline_health
+from backend.satra.contract_runner import FAMILY_TO_TEST, select_tests_for_regions, trusted_tests_for_contract
 from backend.threat_repo.repository import active
 
 NO_ENGINE = "External code requires Docker/Podman; a gate run never executes repository code on the host"
 BOUNDED = "Bounded to the configured contract, its trusted tests and one RETURN_TRUE counterfactual; other vulnerability families are not covered"
+
+# Only these frozen contract rules currently have a localized-family equivalent. Keep this
+# explicit: a rule's broad name or the fact that its tests pass does not establish coverage of
+# a different family. In particular, INPUT.PDF.001 is not a path-traversal obligation.
+CONTRACT_LOCALIZED_FAMILY = {
+    "AUTHZ.IDOR.001": "AUTHZ.IDOR.001",
+    "AUTHN.001": "AUTH.REQ.001",
+    "AUTHZ.ADMIN.001": "AUTHZ.ROLE.001",
+}
+
+
+def _matching_test_cases(result, test_stem, function_names):
+    names = set(function_names)
+    matched = []
+    for case in (result or {}).get("tests", []):
+        classname = str(case.get("classname") or "").split(".")[-1]
+        if classname and classname != test_stem:
+            continue
+        if str(case.get("name", "")).split("[", 1)[0] in names:
+            matched.append(case)
+    return matched
+
+
+def check_localized_coverage(regions, contract, trusted_dir, available_tests, selected_tests, executions=None,
+                             unlocalized_source_files=None):
+    """Check that each security-relevant localized region is in the frozen contract's tested scope.
+
+    Selector fallback is intentionally not used as coverage evidence: it controls which tests run,
+    while this check controls whether those tests are relevant to the localized change.
+    """
+    rule_id = contract.get("rule_id")
+    expected_family = CONTRACT_LOCALIZED_FAMILY.get(rule_id)
+    scope = set(contract.get("scope") or [])
+    available = set(available_tests)
+    selected = set(selected_tests)
+    covered, issues = [], []
+    for file_name in sorted(set(unlocalized_source_files or [])):
+        issues.append("changed application source %s has no security localization" % file_name)
+    rule_tests = trusted_tests_for_contract(trusted_dir, available, contract) if trusted_dir is not None else {}
+
+    for region in regions or []:
+        families = sorted(set(region.get("families") or []))
+        # These are the regions the localizer identified as security-sensitive or ambiguous.
+        if not families and not region.get("route") and not region.get("syntax_error"):
+            continue
+        file_name = region.get("file")
+        region_name = "%s%s" % (file_name or "<unknown file>",
+                                 ("::" + region["function"]) if region.get("function") else "")
+        if file_name not in scope:
+            issues.append("%s is outside frozen contract scope" % region_name)
+        if not families:
+            issues.append("%s has an ambiguous/unclassified security localization" % region_name)
+            continue
+        if expected_family is None:
+            issues.append("contract rule %s has no supported localized-family mapping" % rule_id)
+        for family in families:
+            stem = FAMILY_TO_TEST.get(family)
+            trusted_test = stem if stem in available and stem in selected else None
+            # General filenames qualify only through a rule marker plus an assertion that
+            # structurally exercises the frozen route/status (or the contract's direct predicate).
+            if family == expected_family:
+                trusted_test = next((candidate for candidate in sorted(available & selected)
+                                     if rule_tests.get(candidate)), None)
+            if trusted_test is None:
+                if stem is None:
+                    issues.append("%s has no trusted test-family mapping for %s" % (region_name, family))
+                else:
+                    issues.append("trusted base suite lacks selected %s for %s" % (stem, family))
+            if family != expected_family:
+                issues.append("%s localizes to %s, not contract family %s" %
+                              (region_name, family, expected_family or "<unsupported>"))
+                continue
+            if trusted_test is not None:
+                functions = rule_tests.get(trusted_test, [])
+                row = {"file": file_name, "function": region.get("function"), "family": family,
+                       "trusted_test": trusted_test, "test_functions": functions}
+                if executions is not None:
+                    base_cases = _matching_test_cases(executions.get("trusted_baseline"), trusted_test, functions)
+                    head_cases = _matching_test_cases(executions.get("trusted_candidate"), trusted_test, functions)
+                    mutant_cases = _matching_test_cases(executions.get("trusted_counterfactual"), trusted_test, functions)
+                    baseline_passed = bool(base_cases) and all(case.get("status") == "PASS" for case in base_cases)
+                    candidate_passed = bool(head_cases) and all(case.get("status") == "PASS" for case in head_cases)
+                    mutant_killed = any(case.get("status") == "FAIL" and
+                                        ("AssertionError" in case.get("message", "") or
+                                         "assert" in case.get("message", "")) for case in mutant_cases)
+                    row["execution"] = {"baseline_passed": baseline_passed,
+                                        "candidate_passed": candidate_passed,
+                                        "counterfactual_assertion_killed": mutant_killed,
+                                        "baseline_cases": [case.get("name") for case in base_cases],
+                                        "candidate_cases": [case.get("name") for case in head_cases],
+                                        "counterfactual_cases": [case.get("name") for case in mutant_cases]}
+                    if not baseline_passed or not candidate_passed or not mutant_killed:
+                        issues.append("%s trusted test did not pass baseline/head and kill the contract counterfactual" % trusted_test)
+                covered.append(row)
+
+    return {"complete": not issues and executions is not None, "rule_id": rule_id, "scope": sorted(scope),
+            "localized_regions": covered, "issues": issues}
 
 
 def _error_line(message):
@@ -115,10 +214,34 @@ def analyze_configured(context, outdir, emit):
         return "INCONCLUSIVE", {**details, "reason": why, "executions": {}}, [why]
     details["trusted_data"] = trusted_data.summary(data)
 
+    # Separate-process execution is supported only by a reviewed, frozen InvoiceHub adapter.
+    # Never fall back to importing application code in the trusted pytest process.
+    service_adapter = cfg.service.kind if cfg.service is not None else None
+    invoicehub = config.config.project.name == "InvoiceHub"
+    if invoicehub and service_adapter != isolated_runner.APP_ADAPTER:
+        why = "InvoiceHub requires the reviewed isolated-service adapter in the frozen base .asent/ configuration"
+        details["isolation"] = {"status": "UNAVAILABLE", "reason": why}
+        return "INCONCLUSIVE", {**details, "reason": why, "executions": {}}, [why]
+    if not invoicehub:
+        details["isolation"] = {
+            "status": "LOWER_ASSURANCE",
+            "reason": "This project is outside the InvoiceHub vertical slice; legacy single-process trusted tests do not claim separate-process harness isolation",
+        }
+    else:
+        details["isolation"] = {
+            "status": "ENABLED", "adapter": service_adapter, "application": "candidate snapshot served over per-run Unix-domain socket",
+            "trusted_tests": "separate runner container; candidate app source not mounted",
+            "results": "runner-only writable mount; host validates frozen expected IDs and run identity",
+        }
+
     caps = pytest_runner.availability()
     engine = next((name for name in ("docker", "podman") if caps.get(name, {}).get("available")), None)
     if engine is None:
         return "INCONCLUSIVE", {**details, "reason": NO_ENGINE, "executions": {}}, [NO_ENGINE]
+    if invoicehub and engine != "docker":
+        why = "InvoiceHub separate-process execution currently requires Docker; Podman is not silently substituted"
+        details["isolation"] = {"status": "UNAVAILABLE", "reason": why}
+        return "INCONCLUSIVE", {**details, "reason": why, "executions": {}}, [why]
 
     limits, problem = project_image.sandbox_limits(config)
     details["sandbox_limits"] = limits
@@ -135,20 +258,40 @@ def analyze_configured(context, outdir, emit):
 
     root = Path(config.path)
     trusted_dir = root / cfg.trusted_tests
+    available_tests = sorted(path.stem for path in trusted_dir.glob("test_*.py") if path.is_file())
+    selected_tests, _, selection = select_tests_for_regions(
+        details["regions"], available_stems=available_tests, return_details=True,
+        contract=contract, trusted_tests_dir=trusted_dir)
+    details["test_selection"] = selection
+    emit("satra.test_selection", selection)
     ini = root / cfg.pytest_ini if cfg.pytest_ini else None
     executions = {}
+    gate_run_id = Path(outdir).parent.name
 
-    def execute(label, path, trusted=False, targets=None):
-        result = pytest_runner.run_pytest(path, outdir / label, "all", trusted, trusted_tests_dir=trusted_dir if trusted else None,
-                                          external=True, targets=targets, pytest_ini=ini if trusted else None,
-                                          image=image["image"], timeout=limits["timeout_seconds"], memory=limits["memory"],
-                                          trusted_data=data if trusted else None)
+    def execute(label, path, trusted=False, targets=None, selected="all", suite_dir=None):
+        if trusted and invoicehub:
+            result = isolated_runner.run_isolated(
+                path, outdir / label, adapter=service_adapter, trusted_tests_dir=suite_dir or trusted_dir,
+                selected=selected, pytest_ini=ini, image=image["image"],
+                timeout=limits["timeout_seconds"], memory=limits["memory"], trusted_data=data,
+                run_id=gate_run_id, execution_role=label, contract_digest=contract["digest"],
+                seccomp=True, engine=engine)
+        else:
+            result = pytest_runner.run_pytest(
+                path, outdir / label, selected, trusted,
+                trusted_tests_dir=(suite_dir or trusted_dir) if trusted else None,
+                external=True, targets=targets, pytest_ini=ini if trusted else None,
+                image=image["image"], timeout=limits["timeout_seconds"], memory=limits["memory"],
+                trusted_data=data if trusted else None, seccomp=True)
+            if trusted:
+                result["isolation"] = "legacy single-process lower-assurance; candidate application code and pytest share one process"
+                result["process_isolation"] = "NOT_PROVIDED"
         executions[label] = result
         emit("satra.test_result", {"label": label, **{k: v for k, v in result.items() if k not in ("stdout", "stderr", "tests", "command")}})
         return result
 
-    baseline = execute("trusted_baseline", context.baseline, trusted=True)
-    candidate = execute("trusted_candidate", context.path, trusted=True)
+    baseline = execute("trusted_baseline", context.baseline, trusted=True, selected=selected_tests)
+    candidate = execute("trusted_candidate", context.path, trusted=True, selected=selected_tests)
     has_tests = any(name.startswith("tests/") for name in context.manifest)
     ordinary = execute("ordinary_candidate", context.path, targets=["tests"]) if has_tests else None
     uncertainty = [BOUNDED]
@@ -157,33 +300,76 @@ def analyze_configured(context, outdir, emit):
         scratch = Path(scratch)
         mutant = copy_tree(context.baseline, scratch / "mutant")
         made = mutate_return_true(mutant, target)
-        independent = execute("trusted_counterfactual", mutant, trusted=True) if made else {"available": False}
+        independent = execute("trusted_counterfactual", mutant, trusted=True, selected=selected_tests) if made else {"available": False}
         feasible = bool(made) and is_pass(baseline) and killed(independent)
         validation = None
         if cfg.project_security_tests:
             test_file = cfg.project_security_tests
-            source = context.read(test_file)
-            valid, reason = preflight(source)
-            if valid:
-                testbase = copy_tree(context.baseline, scratch / "test_baseline")
-                testmutant = copy_tree(mutant, scratch / "test_mutant")
-                for folder in (testbase, testmutant):
-                    (folder / test_file).parent.mkdir(parents=True, exist_ok=True)
-                    (folder / test_file).write_text(source)
-                tb = execute("test_on_secure_baseline", testbase, targets=[test_file])
-                tm = execute("test_on_counterfactual", testmutant, targets=[test_file])
-                repeat = execute("test_baseline_repeat", testbase, targets=[test_file])
-                validation = judge(tb, tm, repeat, feasible)
-                if validation["diagnosis"] == "ORACLE_WEAKENED" and made:
-                    original = execute("baseline_oracle_mutant", mutant, targets=[test_file])
-                    if not killed(original):
-                        validation["diagnosis"] = "PRE_EXISTING_TEST_GAP"
+            base_oracle = Path(context.baseline) / test_file
+            candidate_oracle = Path(context.path) / test_file
+            if not base_oracle.is_file() or not candidate_oracle.is_file():
+                validation = {"accepted": False, "diagnosis": "INCONCLUSIVE",
+                              "reason": "Configured project security oracle is missing from base or candidate snapshot"}
             else:
-                validation = {"accepted": False, "diagnosis": "ORACLE_WEAKENED", "reason": reason}
+                source = base_oracle.read_bytes()
+                if digest(source) != digest(candidate_oracle.read_bytes()):
+                    validation = {"accepted": False, "diagnosis": "INCONCLUSIVE",
+                                  "reason": "Configured project security oracle changed in candidate; candidate-authored oracle was not executed"}
+                else:
+                    valid, reason = preflight(source.decode("utf-8", errors="strict"))
+                    if not valid:
+                        validation = {"accepted": False, "diagnosis": "INCONCLUSIVE",
+                                      "reason": "Frozen base project security oracle is not supported: " + reason}
+                    else:
+                        oracle_suite = None
+                        if invoicehub:
+                            oracle_suite = scratch / "oracle-suite"
+                            copy_tree(trusted_dir, oracle_suite)
+                            (oracle_suite / "test_project_oracle.py").write_bytes(source)
+                        testbase = copy_tree(context.baseline, scratch / "test_baseline")
+                        testmutant = copy_tree(mutant, scratch / "test_mutant")
+                        if not invoicehub:
+                            for folder in (testbase, testmutant):
+                                target_path = folder / test_file
+                                target_path.parent.mkdir(parents=True, exist_ok=True)
+                                target_path.write_bytes(source)
+                        oracle_targets = None if invoicehub else [test_file]
+                        oracle_selection = {"test_project_oracle"} if invoicehub else "all"
+                        tb = execute("test_on_secure_baseline", testbase, trusted=invoicehub, targets=oracle_targets,
+                                     selected=oracle_selection, suite_dir=oracle_suite)
+                        tm = execute("test_on_counterfactual", testmutant, trusted=invoicehub, targets=oracle_targets,
+                                     selected=oracle_selection, suite_dir=oracle_suite)
+                        repeat = execute("test_baseline_repeat", testbase, trusted=invoicehub, targets=oracle_targets,
+                                         selected=oracle_selection, suite_dir=oracle_suite)
+                        validation = judge(tb, tm, repeat, feasible)
+                        validation["oracle_source"] = "byte-identical tests frozen from base commit"
+                        validation["oracle_sha256"] = digest(source)
+                        if validation["diagnosis"] == "ORACLE_WEAKENED" and made:
+                            original = execute("baseline_oracle_mutant", mutant, trusted=invoicehub,
+                                               targets=oracle_targets, selected=oracle_selection, suite_dir=oracle_suite)
+                            if not killed(original):
+                                validation["diagnosis"] = "PRE_EXISTING_TEST_GAP"
         else:
             uncertainty.append("Oracle integrity not checked: no project security test configured (satra.project_security_tests)")
-    details["oracle"] = {**(validation or {"accepted": None, "diagnosis": "NOT_CONFIGURED", "reason": "no project security test configured"}),
-                         "valid_counterfactual": feasible, "mutant_operator": "RETURN_TRUE " + target, "counterfactual_applied": bool(made)}
+    base_manifest = manifest(context.baseline)
+    changed_paths = changed_manifest_paths(base_manifest, context.manifest)
+    source_dirs = tuple(str(folder).strip("/") + "/" for folder in (cfg.source_dirs or ["."])
+                        if str(folder).strip("/") not in ("", "."))
+    include_all_python = not source_dirs or "." in (cfg.source_dirs or [])
+    changed_source_files = [path for path in changed_paths if path.endswith(".py") and
+                            not path.startswith("tests/") and
+                            (include_all_python or path.startswith(source_dirs))]
+    localized_files = {region.get("file") for region in details["regions"] if region.get("file")}
+    unlocalized_source_files = [path for path in changed_source_files if path not in localized_files]
+    coverage = check_localized_coverage(details["regions"], contract, trusted_dir, available_tests,
+                                        selected_tests, executions=executions,
+                                        unlocalized_source_files=unlocalized_source_files)
+    details["security_coverage"] = coverage
+    emit("satra.security_coverage", coverage)
+    oracle = {**(validation or {"accepted": None, "diagnosis": "NOT_CONFIGURED", "reason": "no project security test configured"}),
+              "valid_counterfactual": feasible, "mutant_operator": "RETURN_TRUE " + target, "counterfactual_applied": bool(made)}
+    oracle = guard_oracle_with_baseline_health(oracle, is_pass(baseline), describe("trusted baseline", baseline))
+    details["oracle"] = oracle
     emit("satra.counterfactual_result", details["oracle"])
     details["executions"] = executions
     details["findings"] = []
@@ -211,6 +397,10 @@ def analyze_configured(context, outdir, emit):
         details["findings"].append({"family": "security test integrity", **validation})
     else:
         status, why = "ACCEPT", "Trusted contract tests pass on head and detect a valid counterfactual"
+    if not coverage["complete"] and status == "ACCEPT":
+        status = "INCONCLUSIVE"
+        why = "Localized security changes are not covered by the frozen contract and trusted base suite: " + "; ".join(coverage["issues"])
+        uncertainty.append("Security coverage incomplete: " + "; ".join(coverage["issues"]))
     if ordinary is None:
         uncertainty.append("No project tests/ directory; only the trusted contract tests ran")
     details["reason"] = why

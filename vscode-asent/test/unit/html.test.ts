@@ -3,6 +3,7 @@ import * as assert from "assert";
 import { renderPanel, escapeHtml, csp } from "../../src/html";
 import { parseReport, fromJson } from "../../src/report";
 import { fixtureJson, fixtureText } from "./fixtures";
+import { PersistedDashboard } from "../../src/backend";
 
 const NONCE = "bm9uY2Utb2YtdGhlLXRlc3Q=";
 const render = (name: string) => renderPanel(parseReport(fixtureText("reports", name)), { nonce: NONCE });
@@ -67,5 +68,51 @@ describe("panel HTML", () => {
 
   it("a nonce that is not base64 is refused (it is placed inside the CSP)", () => {
     assert.throws(() => renderPanel(null, { nonce: "x'; script-src *" }), /nonce/);
+  });
+
+  it("renders one persisted run with module evidence, event history, integrity and bounded claim", () => {
+    const raw = fixtureJson("reports", "accept.json");
+    raw.run_id = "run-123";
+    const report = parseReport(JSON.stringify(raw));
+    const common = { run_id: "run-123", candidate_snapshot: "candidate-sha", integrity_valid: true, stale: false };
+    const dashboard: PersistedDashboard = {
+      state: "ready", baseUrl: "http://127.0.0.1:8000", repository: "/workspace/invoicehub", requestedRunId: "run-123",
+      runs: [], run: { run_id: "run-123", created_at: "now", lifecycle: "COMPLETE", final_decision: "ACCEPT",
+        reasons: ["All applicable modules supplied current evidence"], candidate_snapshot: "candidate-sha",
+        gate: { repository: "/workspace/invoicehub", base: { ref: "main", sha: "base-sha" }, head: { ref: "WORKTREE", sha: "head-sha" } },
+        applicable: ["CAVR", "SATRA", "SABLE"] },
+      events: [{ id: 1, run_id: "run-123", kind: "final_gate.changed", timestamp: "now", data: { decision: "ACCEPT" } }],
+      evidence: [
+        { ...common, analyzer: "CAVR", status: "VERIFIED", evidence_id: "cavr-1", details: { reason: "Dependency verified", pipeline: [{ file: "requirements.txt", status: "VERIFIED", rule: "ALL_CHECKS_PASSED", packages: [{ name: "pypdf", version: "6.21.4", status: "VERIFIED", sha256: "artifact-sha" }] }] } },
+        { ...common, analyzer: "SATRA", status: "ACCEPT", evidence_id: "satra-1", details: { reason: "Trusted tests passed", test_selection: { requested_tests: ["test_path_traversal"], selected_tests: ["test_security"], fallback: true, reason: "Mapped test unavailable" }, executions: { trusted_candidate: { available: true, passed: 15, failed: 0, errors: 0, isolation: "container with network none" } }, oracle: { valid_counterfactual: true, mutant_operator: "RETURN_TRUE" } } },
+        { ...common, analyzer: "SABLE", status: "PRESERVED", evidence_id: "sable-1", details: { reason: "Modeled obligation preserved", obligations: [{ id: "least-privilege", status: "PRESERVED", reason: "Exact modeled least privilege holds", details: { baseline_graph: { nodes: [{ id: "aws_s3_bucket.data" }], edges: [] }, candidate_graph: { nodes: [{ id: "aws_s3_bucket.data" }], edges: [] } } }] } },
+      ],
+      report: { run: { run_id: "run-123" }, evidence_state: [{ module: "CAVR", integrity_valid: true, snapshot: "candidate-sha", stale: false }],
+        bounded_claim: "Supported obligations only.", residual_uncertainty: [], event_count: 1 },
+      bindingWarnings: [], error: null, refreshedAt: "now",
+    };
+    const html = renderPanel(report, { nonce: NONCE }, dashboard);
+    assert.match(html, /\.module-evidence-grid \{ grid-template-columns:minmax\(0,1fr\); \}/);
+    assert.match(html, /class="dashboard-grid module-evidence-grid"/);
+    for (const value of ["run-123", "Same-run identity", "pypdf==6.21.4", "full-suite fallback", "trusted_candidate", "least-privilege", "final_gate.changed", "Supported obligations only."]) {
+      assert.ok(html.includes(value), value);
+    }
+    assert.match(html, /CLI report ID and decision match this persisted run/);
+    assert.doesNotMatch(html, /<script/i);
+  });
+
+  it("escapes package-controlled evidence and reports missing module evidence as unavailable", () => {
+    const dashboard: PersistedDashboard = {
+      state: "ready", baseUrl: "http://127.0.0.1:8000", repository: "/workspace/invoicehub", requestedRunId: "run-123",
+      runs: [], run: { run_id: "run-123", lifecycle: "COMPLETE", final_decision: "REVIEW", gate: { repository: "/workspace/invoicehub" } },
+      events: [], evidence: [{ run_id: "run-123", analyzer: "CAVR", status: "UNKNOWN", evidence_id: "c1", details: { reason: "<script>alert(1)</script>" } }],
+      report: { run: { run_id: "run-123" }, evidence_state: [], bounded_claim: "Supported scope.", residual_uncertainty: [] },
+      bindingWarnings: [], error: null, refreshedAt: "now",
+    };
+    const html = renderPanel(null, { nonce: NONCE }, dashboard);
+    assert.ok(html.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert.ok(html.includes("No persisted SATRA-RV — Test integrity evidence record"));
+    assert.ok(html.includes("No persisted SABLE — Infrastructure continuity evidence record"));
+    assert.doesNotMatch(html, /<script/i);
   });
 });

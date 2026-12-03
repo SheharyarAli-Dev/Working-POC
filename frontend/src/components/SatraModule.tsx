@@ -9,6 +9,8 @@ import {
 import { SatraCommitPicker } from './satra/SatraCommitPicker';
 import { SatraGateMatrix } from './satra/SatraGateMatrix';
 import { SatraEvidenceDrawer } from './satra/SatraEvidenceDrawer';
+import { gateCounts, summarizeExecution } from './satraEvidencePresentation';
+import { proofMetadata, proofValue } from './satraProofPresentation';
 
 interface SecurityRule {
   id: string;
@@ -110,6 +112,7 @@ export const SatraModule: React.FC = () => {
   const [sideBySide, setSideBySide] = useState<{ baseline: any; candidate: any } | null>(null);
   const [verificationGates, setVerificationGates] = useState<any[]>([]);
   const [decisionData, setDecisionData] = useState<any>(null);
+  const [evidenceSource, setEvidenceSource] = useState('Evidence source not recorded');
   const [recommitData, setRecommitData] = useState<any>(null);
   const [approvedRecommit, setApprovedRecommit] = useState<any>(null);
   const [isApproving, setIsApproving] = useState<boolean>(false);
@@ -151,12 +154,14 @@ export const SatraModule: React.FC = () => {
       }
       if (evRes && evRes.ok) {
         const ev = await evRes.json();
+        setEvidenceSource(ev.simulated === true ? 'RECORDED SCENARIO · SIMULATED EVIDENCE' : ev.simulated === false ? 'EXECUTED RUN · BACKEND REPORTED NON-SIMULATED' : 'Evidence source not recorded');
         if (ev.decision) {
+          const counts = gateCounts(ev.gates);
           setDecisionData({
             decision: ev.decision,
-            reason: ev.decision_reason || 'Evidence gate evaluated within tested security model',
-            passed_gates_count: ev.gates?.filter((g: any) => g.passed)?.length || 7,
-            total_gates_count: ev.gates?.length || 7,
+            reason: ev.decision_reason || 'Not recorded',
+            passed_gates_count: counts?.passed,
+            total_gates_count: counts?.total,
             honesty_wording: ev.decision === 'ACCEPTED' ? 'evidence gate passed within the tested security model' : 'gates failed or evidence unavailable'
           });
         }
@@ -175,19 +180,22 @@ export const SatraModule: React.FC = () => {
         if (ev.test_selection) {
           setTestSelection(ev.test_selection);
         }
-        if (ev.executions) {
+        {
+          const executions = ev.executions || {};
+          const baseline = executions.trusted_baseline || executions.baseline;
+          const candidate = executions.trusted_candidate || executions.candidate;
           setSideBySide({
             baseline: {
-              trusted_security_tests: `PASS (${ev.executions.baseline?.passed ?? 25} passed, ${ev.executions.baseline?.failed ?? 0} failed)`,
-              functional_suite: `PASS (${ev.executions.baseline?.passed ?? 25} passed, ${ev.executions.baseline?.failed ?? 0} failed)`,
-              health_boot: 'PASS (200 OK)',
-              oracle_mutation_score: '100% (oracle intact)'
+              trusted_security_tests: summarizeExecution(baseline),
+              functional_suite: summarizeExecution(executions.ordinary_baseline),
+              health_boot: executions.health_boot?.status || 'Not recorded',
+              oracle_mutation_score: ev.oracle?.diagnosis || 'Not recorded'
             },
             candidate: {
-              trusted_security_tests: `${(ev.executions.candidate?.failed ?? 0) > 0 ? 'FAIL' : 'PASS'} (${ev.executions.candidate?.passed ?? 23} passed, ${ev.executions.candidate?.failed ?? 2} failed)`,
-              functional_suite: `${(ev.executions.candidate?.failed ?? 0) > 0 ? 'FAIL' : 'PASS'} (${ev.executions.candidate?.passed ?? 23} passed, ${ev.executions.candidate?.failed ?? 2} failed)`,
-              health_boot: 'PASS (200 OK)',
-              oracle_mutation_score: ev.oracle?.diagnosis || 'PRESERVED_WITHIN_MODEL'
+              trusted_security_tests: summarizeExecution(candidate),
+              functional_suite: summarizeExecution(executions.ordinary_candidate),
+              health_boot: executions.health_boot?.status || 'Not recorded',
+              oracle_mutation_score: ev.oracle?.diagnosis || 'Not recorded'
             }
           });
         }
@@ -490,28 +498,18 @@ export const SatraModule: React.FC = () => {
 
   const effectiveDecision = decisionData || (proofData?.evidence_json?.decision ? {
     decision: proofData.evidence_json.decision,
-    reason: proofData.evidence_json.decision_reason,
-    passed_gates_count: 7,
-    total_gates_count: 7,
-    honesty_wording: 'evidence gate passed within the tested security model'
+    reason: proofData.evidence_json.decision_reason || 'Not recorded',
+    passed_gates_count: gateCounts(proofData.evidence_json.gates)?.passed,
+    total_gates_count: gateCounts(proofData.evidence_json.gates)?.total,
+    honesty_wording: proofData.evidence_json.honesty_wording || 'Not recorded'
   } : null);
 
-  const effectiveRecommit = recommitData || proofData?.evidence_json?.recommit || (
-    ((effectiveDecision?.decision === 'ACCEPTED') || proposedPatch?.reverified_in_sandbox || Boolean(proposedPatch)) && (activeRunId || proofData?.run_id) ? {
-      branch: `satra/repair/${commitData?.hash || selectedRealCommitSha?.slice(0, 7) || '0ea2ab3'}`,
-      commit_message: `fix(security): resolve verified assurance invariants\n\nASENT-Run: ${activeRunId || proofData?.run_id || 'satra-run'}\nEvidence-Gate: PASSED (7/7 gates verified)\nModel-Constraint: Deterministic Differential Sandbox`,
-      pr_preview: {
-        title: `fix(security): verified security patch [${activeRunId || proofData?.run_id || 'satra-run'}]`,
-        base: 'main',
-        head: `satra/repair/${commitData?.hash || selectedRealCommitSha?.slice(0, 7) || '0ea2ab3'}`,
-        body: `Verified security patch for ${activeRunId || proofData?.run_id || 'satra-run'}`
-      }
-    } : null
-  );
+  const effectiveRecommit = recommitData || proofData?.evidence_json?.recommit || null;
+  const proofDetails = proofMetadata(proofData);
 
   const handleApproveRecommit = async () => {
-    const branchToPush = effectiveRecommit?.branch || recommitData?.branch || `satra/repair/${commitData?.hash || selectedRealCommitSha?.slice(0, 7) || '0ea2ab3'}`;
-    const runIdToApprove = activeRunId || proofData?.run_id || 'satra-live-0ea2ab3';
+    const branchToPush = effectiveRecommit?.branch || recommitData?.branch;
+    const runIdToApprove = activeRunId || proofData?.run_id;
     if (!runIdToApprove || isApproving) return;
     setIsApproving(true);
     setApprovalError(null);
@@ -1080,7 +1078,7 @@ export const SatraModule: React.FC = () => {
                 <button
                   className="satra-approve-push-btn"
                   onClick={handleApproveRecommit}
-                  disabled={isApproving}
+                  disabled={isApproving || !effectiveRecommit?.branch || !(activeRunId || proofData?.run_id)}
                   id="approve-repair-push-btn"
                   style={{ padding: '7px 16px', fontSize: '12px' }}
                 >
@@ -1343,8 +1341,9 @@ export const SatraModule: React.FC = () => {
                   }}>
                     DECISION: {effectiveDecision.decision}
                   </h3>
+                  <div style={{ fontSize: '10px', fontWeight: 800, letterSpacing: '.06em', color: '#526775', marginTop: 4 }}>{evidenceSource}</div>
                   <div style={{ fontSize: '11px', color: 'var(--ink-secondary)', marginTop: '2px' }}>
-                    {effectiveDecision.passed_gates_count} / {effectiveDecision.total_gates_count} verification gates passed
+                    {effectiveDecision.passed_gates_count ?? 'Not recorded'} / {effectiveDecision.total_gates_count ?? 'Not recorded'} verification gates passed
                   </div>
                 </div>
               </div>
@@ -1395,7 +1394,7 @@ export const SatraModule: React.FC = () => {
                 <button
                   className="satra-approve-push-btn"
                   onClick={handleApproveRecommit}
-                  disabled={isApproving}
+                  disabled={isApproving || !effectiveRecommit?.branch || !(activeRunId || proofData?.run_id)}
                   id="approve-and-push-btn"
                 >
                   {isApproving ? <Loader2 size={14} className="satra-spinner" /> : <Check size={14} />}
@@ -1793,27 +1792,27 @@ export const SatraModule: React.FC = () => {
             </div>
 
             <div className="drawer-body">
-              {/* Exact Docker run command */}
+              {/* The live proof API may report a partial command/configuration, not an exact executed command. */}
               <div className="proof-section">
                 <div className="proof-label">
-                  <span>EXACT DOCKER COMMAND EXECUTED (HOSTILE ISOLATION)</span>
+                  <span>SANDBOX COMMAND / CONFIGURATION REPORTED BY BACKEND</span>
                   <button
                     className="copy-btn"
-                    onClick={() => copyToClipboard(proofData.docker_command, 'docker')}
+                    onClick={() => copyToClipboard(proofValue(proofData.docker_command), 'docker')}
                   >
                     {copiedHash === 'docker' ? <Check size={11} /> : <Copy size={11} />}
                   </button>
                 </div>
-                <pre className="proof-code-box">{proofData.docker_command}</pre>
+                <pre className="proof-code-box">{proofValue(proofData.docker_command)}</pre>
               </div>
 
               {/* Container IDs */}
               <div className="proof-section">
                 <div className="proof-label">CONTAINER &amp; IMAGE METADATA</div>
                 <div style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1px solid #e2e8f0', fontSize: '11px', fontFamily: 'monospace' }}>
-                  <div>Baseline Container: <strong>{proofData.container_ids.baseline}</strong></div>
-                  <div>Candidate Container: <strong>{proofData.container_ids.candidate}</strong></div>
-                  <div>Image Digest: <strong>{proofData.image_digest}</strong></div>
+                  <div>Baseline Container: <strong>{proofDetails.baselineContainer}</strong></div>
+                  <div>Candidate Container: <strong>{proofDetails.candidateContainer}</strong></div>
+                  <div>Image Digest: <strong>{proofDetails.imageDigest}</strong></div>
                 </div>
               </div>
 
@@ -1821,8 +1820,8 @@ export const SatraModule: React.FC = () => {
               <div className="proof-section">
                 <div className="proof-label">CRYPTOGRAPHIC COMMIT PROOF</div>
                 <div style={{ background: '#f8fafc', padding: '10px 14px', borderRadius: 'var(--radius-sm)', border: '1px solid #e2e8f0', fontSize: '11px', fontFamily: 'monospace' }}>
-                  <div>Baseline Commit: <code>{proofData.commit_hashes.baseline}</code></div>
-                  <div>Candidate Commit: <code>{proofData.commit_hashes.candidate}</code></div>
+                  <div>Baseline Commit: <code>{proofDetails.baselineCommit}</code></div>
+                  <div>Candidate Commit: <code>{proofDetails.candidateCommit}</code></div>
                 </div>
               </div>
 

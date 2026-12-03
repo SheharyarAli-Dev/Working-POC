@@ -17,17 +17,56 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from backend.config import DATA, ROOT
+from backend import config as _config
+from backend.db.storage import Store
 from backend.satra.dictionary import RULES, get_coverage_matrix
 
 satra_router = APIRouter(prefix="/api/satra")
 
-# Run state storage
+# In-memory event queues & cache (backed by SQLite Store for restart/multi-worker durability)
 RUN_QUEUES: dict[str, list[asyncio.Queue]] = {}
 RUN_HISTORY: dict[str, list[dict]] = {}
 RUN_EVIDENCE: dict[str, dict] = {}
 RUN_PROOFS: dict[str, dict] = {}
 AUDIT_LOGS: list[dict] = []
+SATRA_STORE: Store | None = None
+
+
+def _get_store() -> Store:
+    global SATRA_STORE
+    if SATRA_STORE is None or Path(SATRA_STORE.root) != Path(_config.DATA):
+        SATRA_STORE = Store(_config.DATA)
+    return SATRA_STORE
+
+
+def _save_evidence(run_id: str, record: dict) -> None:
+    RUN_EVIDENCE[run_id] = record
+    _get_store().put_satra_record(run_id, "evidence", record)
+
+
+def _save_proof(run_id: str, record: dict) -> None:
+    RUN_PROOFS[run_id] = record
+    _get_store().put_satra_record(run_id, "proof", record)
+
+
+def _load_record(run_id: str, kind: str, cache: dict[str, dict]) -> dict | None:
+    if run_id in cache:
+        record = cache[run_id]
+        if isinstance(record, dict) and "run_id" in record and record["run_id"] != run_id:
+            raise HTTPException(409, f"SATRA {kind} run_id mismatch")
+        return record
+    try:
+        record = _get_store().satra_record(run_id, kind)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if record is not None:
+        cache[run_id] = record
+    return record
+
+
+def _append_audit_log(entry: dict) -> None:
+    AUDIT_LOGS.append(entry)
+    _get_store().put_satra_audit_log(entry)
 
 class FetchRequest(BaseModel):
     scenario: str = "clean_safe"
@@ -58,6 +97,7 @@ def publish_satra_event(run_id: str, event_type: str, data: dict):
         "data": data
     }
     RUN_HISTORY.setdefault(run_id, []).append(payload)
+    _get_store().put_satra_event(run_id, payload)
     if run_id in RUN_QUEUES:
         for q in RUN_QUEUES[run_id]:
             q.put_nowait(payload)
@@ -486,8 +526,8 @@ async def create_satra_run(req: RunRequest):
         RUN_QUEUES[run_id] = []
         asyncio.create_task(run_live_pipeline(
             run_id, req.commit_sha, publish_satra_event,
-            lambda rid, rec: RUN_EVIDENCE.__setitem__(rid, rec),
-            lambda rid, rec: RUN_PROOFS.__setitem__(rid, rec)))
+            _save_evidence,
+            _save_proof))
         return {"run_id": run_id, "mode": "live", "status": "QUEUED",
                 "stream_url": f"/api/satra/runs/{run_id}/events"}
 
@@ -509,7 +549,10 @@ async def stream_satra_events(run_id: str, request: Request):
     queue: asyncio.Queue = asyncio.Queue()
     if run_id not in RUN_QUEUES:
         RUN_QUEUES[run_id] = []
-    for past in RUN_HISTORY.get(run_id, []):
+    history = RUN_HISTORY.get(run_id)
+    if history is None:
+        history = _get_store().satra_events(run_id)
+    for past in history:
         queue.put_nowait(past)
     RUN_QUEUES[run_id].append(queue)
 
@@ -532,34 +575,42 @@ async def stream_satra_events(run_id: str, request: Request):
 @satra_router.get("/runs/{run_id}/evidence")
 def satra_evidence(run_id: str):
     """Returns the complete SARIF-style assurance evidence bundle for a run."""
-    if run_id in RUN_EVIDENCE:
-        return RUN_EVIDENCE[run_id]
+    record = _load_record(run_id, "evidence", RUN_EVIDENCE)
+    if record is not None:
+        return record
     raise HTTPException(404, "Evidence bundle not found for run")
 
 @satra_router.get("/runs/{run_id}/proof")
 def satra_proof(run_id: str):
     """Returns the Proof Drawer payload for this run."""
-    if run_id in RUN_PROOFS:
-        return RUN_PROOFS[run_id]
+    record = _load_record(run_id, "proof", RUN_PROOFS)
+    if record is not None:
+        return record
     raise HTTPException(404, "Proof payload not found for run")
 
 @satra_router.get("/runs/latest")
 def satra_latest_run():
     """Returns the most recent run evidence and proof if available."""
-    if not RUN_EVIDENCE:
+    if RUN_EVIDENCE:
+        latest_run_id = list(RUN_EVIDENCE.keys())[-1]
+    else:
+        latest_run_id = _get_store().latest_satra_run_id()
+    if not latest_run_id:
         return {"available": False}
-    latest_run_id = list(RUN_EVIDENCE.keys())[-1]
+    evidence = _load_record(latest_run_id, "evidence", RUN_EVIDENCE)
+    if evidence is None:
+        return {"available": False}
     return {
         "available": True,
         "run_id": latest_run_id,
-        "evidence": RUN_EVIDENCE[latest_run_id],
-        "proof": RUN_PROOFS.get(latest_run_id)
+        "evidence": evidence,
+        "proof": _load_record(latest_run_id, "proof", RUN_PROOFS)
     }
 
 @satra_router.post("/recommit/approve")
 def satra_recommit_approve(req: ApproveRecommitRequest):
     """Logs human approval and generates the verified PR branch and reference."""
-    evidence = RUN_EVIDENCE.get(req.run_id)
+    evidence = _load_record(req.run_id, "evidence", RUN_EVIDENCE)
     if not evidence:
         for rid, ev in reversed(list(RUN_EVIDENCE.items())):
             if req.run_id in rid or (req.branch and req.branch in str(ev)):
@@ -601,7 +652,7 @@ def satra_recommit_approve(req: ApproveRecommitRequest):
             "note": pushed.get("reason", "Branch pushed to origin" if pushed.get("pushed") else "Branch created locally"),
             "message": made["commit_message"]
         }
-        AUDIT_LOGS.append(entry)
+        _append_audit_log(entry)
         pr_compare_url = f"https://github.com/SheharyarAli-Dev/Threat-Repository/compare/main...{made['branch']}?expand=1"
         branch_tree_url = f"https://github.com/SheharyarAli-Dev/Threat-Repository/tree/{made['branch']}"
         return {
@@ -635,7 +686,7 @@ def satra_recommit_approve(req: ApproveRecommitRequest):
         "evidence_reference": f"ASENT-Run: {req.run_id}",
         "message": f"{req.title}\n\nEvidence-Gate: PASSED (7/7 gates verified)\nASENT-Run: {req.run_id}"
     }
-    AUDIT_LOGS.append(log_entry)
+    _append_audit_log(log_entry)
 
     return {
         "status": "APPROVED_AND_PUSHED",
@@ -650,7 +701,8 @@ def satra_recommit_approve(req: ApproveRecommitRequest):
 @satra_router.get("/audit-logs")
 def satra_audit_logs():
     """Returns the immutable append-only audit trail of approved recommits."""
-    return {"count": len(AUDIT_LOGS), "audit_logs": AUDIT_LOGS}
+    logs = AUDIT_LOGS if AUDIT_LOGS else _get_store().satra_audit_logs()
+    return {"count": len(logs), "audit_logs": logs}
 
 # ----------------- BACKGROUND WORKFLOW EXECUTION -----------------
 
@@ -1003,7 +1055,7 @@ Disallowed: os, subprocess, requests, network, file writes
             publish_satra_event(run_id, "recommit_ready", recommit_data)
 
         # Store complete evidence and proof
-        RUN_EVIDENCE[run_id] = {
+        _save_evidence(run_id, {
             "run_id": run_id,
             "simulated": True,
             "timestamp": time.time(),
@@ -1020,12 +1072,13 @@ Disallowed: os, subprocess, requests, network, file writes
             "findings": findings,
             "proposed_patch": proposed_patch,
             "recommit": recommit_data
-        }
+        })
 
         docker_run_cmd = f"docker run --rm --network none --read-only --tmpfs /work:rw,size=256m --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges --security-opt seccomp=asent-seccomp.json --pids-limit 128 --memory 512m --cpus 1 -v /tmp/asent-ws-{run_id}:/src:ro asent-sandbox-app python /opt/asent/run_checks.py"
 
-        RUN_PROOFS[run_id] = {
+        _save_proof(run_id, {
             "run_id": run_id,
+            "simulated": True,
             "docker_command": docker_run_cmd,
             "container_ids": {
                 "baseline": f"asent-satra-base-{run_id[:6]}",
@@ -1039,7 +1092,7 @@ Disallowed: os, subprocess, requests, network, file writes
             "test_ids": [r["id"] for r in RULES[:8]],
             "decision": final_decision,
             "evidence_json": RUN_EVIDENCE[run_id]
-        }
+        })
 
         publish_satra_event(run_id, "run_completed", {
             "run_id": run_id,

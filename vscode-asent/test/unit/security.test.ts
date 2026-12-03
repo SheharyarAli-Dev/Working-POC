@@ -1,5 +1,5 @@
-// Static checks of src/: the extension only starts asent (argument array, no shell), sends nothing
-// anywhere, stores no tokens or data, and its webview runs no script.
+// Static checks of src/: subprocesses stay argument-array based; API traffic is limited to the guarded
+// loopback reader; the extension stores no tokens or data, and its webview runs no script.
 import * as assert from "assert";
 import * as fs from "fs";
 import * as path from "path";
@@ -11,7 +11,7 @@ const all = files.map((f) => [f, code(f)] as const);
 
 describe("security properties of src/", () => {
   it("has the expected modules", () => {
-    assert.deepStrictEqual(files.sort(), ["args.ts", "check.ts", "cli.ts", "diagnostics.ts", "doctor.ts", "extension.ts", "githooks.ts", "html.ts", "notify.ts", "panel.ts", "report.ts"]);
+    assert.deepStrictEqual(files.sort(), ["args.ts", "backend.ts", "check.ts", "cli.ts", "diagnostics.ts", "doctor.ts", "extension.ts", "githooks.ts", "html.ts", "notify.ts", "panel.ts", "report.ts"]);
   });
 
   it("processes are started only in cli.ts, only with spawn, and never through a shell", () => {
@@ -23,11 +23,18 @@ describe("security properties of src/", () => {
     assert.match(code("cli.ts"), /shell:\s*false/);
   });
 
-  it("no network: no http/https/net/tls/dgram modules, no fetch, no sockets", () => {
+  it("only backend.ts may use HTTP, and it restricts every request to loopback", () => {
+    const imports: string[] = [];
     for (const [f, text] of all) {
-      assert.doesNotMatch(text, /from\s+["'](node:)?(http|https|http2|net|tls|dgram|undici)["']|require\(["'](node:)?(http|https|net|tls|dgram)["']\)/, f);
+      if (/from\s+["'](node:)?(http|https|http2|net|tls|dgram|undici)["']|require\(["'](node:)?(http|https|net|tls|dgram)["']\)/.test(text)) imports.push(f);
       assert.doesNotMatch(text, /\bfetch\s*\(|XMLHttpRequest|WebSocket/, f);
     }
+    assert.deepStrictEqual(imports, ["backend.ts"]);
+    const backend = code("backend.ts");
+    assert.match(backend, /normalizeApiBase/);
+    assert.match(backend, /url\.protocol !== "http:"/);
+    assert.match(backend, /127\.0\.0\.1.*localhost.*\[::1\]/);
+    assert.match(backend, /http\.get\(url/);
   });
 
   it("stores nothing: no SecretStorage, globalState, workspaceState or configuration writes", () => {

@@ -1,6 +1,6 @@
 """`asent gate`: decide one change (base -> head) of a git repository, without a server.
 
-`run_gate(repository, base, head, output_dir, data_dir=None, keep_workdir=False) -> (exit_code, report)`
+`run_gate(repository, base, head, output_dir, data_dir=None, keep_workdir=False, runtime_dir=None) -> (exit_code, report)`
 
 1. Resolve both refs to commit SHAs in the repository (`git_adapter.resolve_commit`).
 2. Export the exact blobs of both commits (`git_adapter.export_commit`; no checkout, no hooks).
@@ -13,8 +13,10 @@ Exit codes: 0 ACCEPT, 1 BLOCK, 2 REVIEW. Every failure (unknown ref, unsafe tree
 config problem) is REVIEW with the reason in the report; if the report cannot be written the exit
 code is 2 whatever the decision, so a pipeline never passes without its evidence.
 
-Work files live in a temporary directory that is deleted afterwards, unless `data_dir` is given
-(its `runtime/` with the run database and CAVR verdict cache is kept and reused) or `keep_workdir`.
+By default, export work and run data use a temporary directory that is deleted afterwards.
+`data_dir` keeps the older `<data_dir>/runtime/` layout. With `runtime_dir`, exports use a
+unique scratch directory under that exact ASENT runtime directory; only that scratch directory
+is deleted, while its database, workspaces and evidence are kept.
 """
 from __future__ import annotations
 
@@ -28,7 +30,7 @@ from pathlib import Path
 
 from backend.config import VERSION
 from backend.gate.summary import module_rows, render_summary
-from backend.integrations.git_adapter import export_commit, resolve_commit
+from backend.integrations.git_adapter import export_commit, export_worktree, resolve_commit
 
 EXIT_CODES = {"ACCEPT": 0, "BLOCK": 1, "REVIEW": 2}
 REPORT_NAME = "asent-report.json"
@@ -45,14 +47,21 @@ def _tools():
         return {"error": f"{type(exc).__name__}: {exc}"}
 
 
-def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir=False):
+def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir=False, runtime_dir=None):
+    if data_dir is not None and runtime_dir is not None:
+        raise ValueError("--data-dir and --runtime-dir cannot be used together")
     repository = Path(repository).expanduser()
     report = {"schema": "asent.gate.v1", "asent_version": VERSION, "generated_at": datetime.now(timezone.utc).isoformat(),
               "repository": str(repository.resolve()), "base": {"ref": base, "sha": None}, "head": {"ref": head, "sha": None},
               "decision": "REVIEW", "exit_code": 2, "reasons": [], "modules": module_rows(None, []),
               "config": {"digest": None, "source": None, "problems": [], "changed_in_head": None},
               "coverage": {}, "tools": {}, "data_dir": None, "run_id": None, "assurance": None}
-    if data_dir is not None:
+    if runtime_dir is not None:
+        persistent_runtime = Path(runtime_dir).expanduser().resolve()
+        persistent_runtime.mkdir(parents=True, exist_ok=True)
+        work = persistent_runtime
+        report["data_dir"] = str(persistent_runtime)
+    elif data_dir is not None:
         work = Path(data_dir).expanduser().resolve()
         work.mkdir(parents=True, exist_ok=True)
         report["data_dir"] = str(work)
@@ -64,12 +73,17 @@ def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir
     try:
         if base is None:  # `asent gate` found no default branch (backend/gate/defaults.py)
             raise ValueError(NO_BASE)
-        for side, ref in (("base", base), ("head", head)):
-            report[side]["sha"] = resolve_commit(repository, ref)
+        report["base"]["sha"] = resolve_commit(repository, base)
+        if head == "WORKTREE":
+            report["head"]["sha"] = export_worktree(repository, exports / "head")
+        else:
+            report["head"]["sha"] = resolve_commit(repository, head)
         export_commit(repository, report["base"]["sha"], exports / "base")
-        export_commit(repository, report["head"]["sha"], exports / "head")
+        if head != "WORKTREE":
+            export_commit(repository, report["head"]["sha"], exports / "head")
         from backend.orchestrator.service import Service
-        service = Service(work / "runtime")
+        service = Service(persistent_runtime if runtime_dir is not None else work / "runtime",
+                          recover_interrupted=False)
         run = service.create_gate_run(exports / "base", exports / "head",
                                       {"repository": report["repository"], "base": report["base"], "head": report["head"]},
                                       title=f"ASENT gate {base} -> {head}")
@@ -89,7 +103,7 @@ def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir
         report["reasons"].append(f"{type(exc).__name__}: {exc}" if not isinstance(exc, ValueError) else str(exc))
     finally:
         shutil.rmtree(exports, ignore_errors=True)
-        if data_dir is None and not keep_workdir:
+        if runtime_dir is None and data_dir is None and not keep_workdir:
             shutil.rmtree(work, ignore_errors=True)
     report["tools"] = _tools()
     report["exit_code"] = EXIT_CODES.get(report["decision"], 2)

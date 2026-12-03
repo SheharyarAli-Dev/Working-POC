@@ -69,6 +69,16 @@ def validate_seccomp_profile(profile_path):
             return None, f"seccomp profile must be a JSON object: {path}"
         if "defaultAction" not in data or "syscalls" not in data:
             return None, f"seccomp profile missing defaultAction or syscalls: {path}"
+        actions = {"SCMP_ACT_ALLOW", "SCMP_ACT_ERRNO", "SCMP_ACT_TRAP", "SCMP_ACT_KILL",
+                   "SCMP_ACT_KILL_PROCESS", "SCMP_ACT_KILL_THREAD", "SCMP_ACT_LOG",
+                   "SCMP_ACT_TRACE", "SCMP_ACT_NOTIFY"}
+        if data["defaultAction"] not in actions or not isinstance(data["syscalls"], list):
+            return None, f"seccomp profile has an invalid defaultAction or syscalls list: {path}"
+        for entry in data["syscalls"]:
+            if (not isinstance(entry, dict) or entry.get("action") not in actions or
+                    not isinstance(entry.get("names"), list) or
+                    any(not isinstance(name, str) or not name for name in entry["names"])):
+                return None, f"seccomp profile has an invalid syscall rule: {path}"
     except Exception as exc:
         return None, f"invalid seccomp profile JSON at {path}: {exc}"
     return path, None
@@ -98,7 +108,7 @@ def get_seccomp_docker_args(profile_path=None):
 
 
 
-def _trusted_layout(base,trusted_tests_dir,pytest_ini,trusted_data=None):
+def _trusted_layout(base,trusted_tests_dir,pytest_ini,trusted_data=None,extra_tests=None):
     """/trusted = base pytest.ini (or an empty one) + the base tests as asent_assurance/ + each declared base data
     file at its project path (backend/satra/trusted_data.py, already checked); /asent = the plugin only."""
     trusted=Path(base)/'trusted';plugin=Path(base)/'asent'
@@ -110,6 +120,15 @@ def _trusted_layout(base,trusted_tests_dir,pytest_ini,trusted_data=None):
     if pytest_ini is not None:shutil.copyfile(pytest_ini,trusted/'pytest.ini')
     else:(trusted/'pytest.ini').write_text('[pytest]\n')
     plugin.mkdir();shutil.copyfile(Path(__file__).with_name('trusted_run_plugin.py'),plugin/(TRUSTED_PLUGIN+'.py'))
+    shutil.copyfile(Path(__file__).with_name('isolated_client.py'),plugin/'asent_satra_client.py')
+    shutil.copyfile(Path(__file__).with_name('uds_protocol.py'),plugin/'uds_protocol.py')
+    for name, source in (extra_tests or {}).items():
+        if not isinstance(name, str) or not name.startswith('test_') or not name.endswith('.py') or '/' in name or '\\' in name:
+            raise ValueError('extra trusted test must be a simple test_*.py filename')
+        target = trusted/'asent_assurance'/name
+        if target.exists():
+            raise ValueError('extra trusted test filename already exists: '+name)
+        target.write_bytes(source if isinstance(source, bytes) else str(source).encode('utf-8'))
     return trusted,plugin
 
 
@@ -168,6 +187,26 @@ def _load_results(xml,exit_code):
     return tests,None,data
 
 
+def _trusted_test_targets(suite, selected):
+    """Resolve selector stems against the frozen trusted suite; any mismatch runs the full suite."""
+    test_dir = Path(suite) / 'asent_assurance'
+    available = sorted(path.stem for path in test_dir.glob('test_*.py') if path.is_file())
+    if selected == 'all':
+        return ['asent_assurance']
+    if isinstance(selected, str):
+        requested = [selected]
+    elif isinstance(selected, (set, frozenset, list, tuple)):
+        requested = sorted({item for item in selected if isinstance(item, str)})
+    else:
+        requested = []
+    # An empty or stale selection must never prune every test or silently run only a partial suite.
+    if not requested or any(stem not in available for stem in requested):
+        return ['asent_assurance']
+    if set(requested) == set(available):
+        return ['asent_assurance']
+    return ['asent_assurance/' + stem + '.py' for stem in requested]
+
+
 def run_pytest(root,output,selected='all',trusted=False,trusted_tests_dir=None,external=False,targets=None,pytest_ini=None,image='asent-sandbox:local',timeout=40,memory='512m',trusted_data=None,seccomp=None):
     # Gate runs pass external=True (never on the host, whatever the files), trusted_tests_dir (the
     # base .asent/ tests), targets (explicit project test paths), pytest_ini (the trusted ini), and
@@ -178,10 +217,12 @@ def run_pytest(root,output,selected='all',trusted=False,trusted_tests_dir=None,e
     # backend.satra.trusted_data.collect on the base) is written next to the suite in that layout only.
     start=time.perf_counter();output=Path(output);output.mkdir(parents=True,exist_ok=True)
     caps=availability();engine=next((e for e in ('docker','podman') if caps[e]['available']),None)
-    if not engine and (external or not permitted_builtin(root)):return {'available':False,'exit_code':None,'reason':'External/modified code requires Docker/Podman; host execution is limited to hash-pinned bundled sources','tests':[]}
-    seccomp_args, seccomp_err = get_seccomp_docker_args(seccomp) if engine else ([], None)
+    seccomp_args, seccomp_err = get_seccomp_docker_args(seccomp)
     if seccomp_err:
-        return {'available': False, 'exit_code': None, 'reason': f'Seccomp security check failed: {seccomp_err}', 'tests': []}
+        return {'available':False,'exit_code':None,'reason':f'Seccomp security check failed: {seccomp_err}','tests':[]}
+    if seccomp_args and not engine:
+        return {'available':False,'exit_code':None,'reason':'Required SATRA seccomp profile cannot be applied without Docker or Podman','tests':[]}
+    if not engine and (external or not permitted_builtin(root)):return {'available':False,'exit_code':None,'reason':'External/modified code requires Docker/Podman; host execution is limited to hash-pinned bundled sources','tests':[]}
     shm,location=_results_parent()
     with tempfile.TemporaryDirectory(prefix='asent-pytest-') as d,tempfile.TemporaryDirectory(prefix='asent-results-',dir=shm,ignore_cleanup_errors=True) as fresh:
         work=copy_tree(root,Path(d)/'project');results=Path(fresh)
@@ -195,8 +236,7 @@ def run_pytest(root,output,selected='all',trusted=False,trusted_tests_dir=None,e
                 try:suite,plugin=_trusted_layout(d,trusted_tests_dir,pytest_ini,trusted_data)
                 except ValueError as e:return {'available':False,'exit_code':None,'reason':str(e),'tests':[]}
             else:copy_tree(trusted_tests_dir,work/'asent_assurance')
-            wanted='asent_assurance/test_'+selected+'.py'
-            targets=['asent_assurance'] if selected=='all' or not (suite/wanted).is_file() else [wanted]
+            targets=_trusted_test_targets(suite,selected)
         elif targets is not None:targets=list(targets)
         elif trusted:
             testdir=work/'assurance';testdir.mkdir()

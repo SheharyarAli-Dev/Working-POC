@@ -228,6 +228,18 @@
           "description": "required when enabled is false",
           "title": "Reason"
         },
+        "service": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SatraService"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "reviewed base-commit application adapter for isolated trusted gate runs"
+        },
         "source_dirs": {
           "description": "application code; empty = whole project",
           "items": {
@@ -255,6 +267,23 @@
         "enabled"
       ],
       "title": "SatraModule",
+      "type": "object"
+    },
+    "SatraService": {
+      "additionalProperties": false,
+      "description": "A fixed, reviewed application adapter used by the separate-process gate runner.",
+      "properties": {
+        "kind": {
+          "const": "invoicehub_fastapi",
+          "description": "the only supported isolated application adapter; launch details are fixed by ASENT",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "title": "SatraService",
       "type": "object"
     }
   },

@@ -90,6 +90,13 @@ class CavrModule(_Module):
     source_dirs: list[ProjectPath] = Field(default_factory=list, description="where call sites are read; empty = whole project")
 
 
+class SatraService(_Model):
+    """A fixed, reviewed application adapter used by the separate-process gate runner."""
+    kind: Literal["invoicehub_fastapi"] = Field(
+        description="the only supported isolated application adapter; launch details are fixed by ASENT"
+    )
+
+
 class SatraModule(_Module):
     contract: AsentPath = Field("satra/contract.json", description="SATRA security contract inside .asent/")
     trusted_tests: AsentPath = Field("satra/trusted_tests", description="trusted pytest directory inside .asent/")
@@ -99,6 +106,9 @@ class SatraModule(_Module):
                                                         "/trusted/<path> (regular data files only; docs/satra/trusted-suite.md)")
     source_dirs: list[ProjectPath] = Field(default_factory=list, description="application code; empty = whole project")
     project_security_tests: Optional[ProjectPath] = Field(None, description="the project's own security test file, checked for a weakened oracle")
+    service: Optional[SatraService] = Field(
+        None, description="reviewed base-commit application adapter for isolated trusted gate runs"
+    )
 
 
 class SableModule(_Module):

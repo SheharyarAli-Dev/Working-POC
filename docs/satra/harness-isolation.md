@@ -1,5 +1,7 @@
 # SATRA trusted runs: keeping the head out of the test harness — implementation notes
 
+> Historical sections record the implementation state and test results at their original dates. Current InvoiceHub execution is described in the Fix 4 section at the end; legacy non-InvoiceHub runs remain lower assurance.
+
 Branch `satra-isolate-head`. Fixes a review finding: in gate mode the pull request's head could fake a
 passing trusted run. `python -m pytest` ran in `/work` (the head copy) with the trusted tests copied into it,
 so a head `pytest.py`, `pytest/` or `_pytest/` replaced pytest, the head's root `conftest.py` was loaded
@@ -753,3 +755,55 @@ All 4 fail before the change. Full suite: 2088 passed, 39 skipped, 1 xfailed.
 
 **Supervisor Q&A prep**
 - *Did this bug change any verdict?* No. `test_changes` is only stored as evidence; the decision logic never reads it.
+
+## Fix 4 — InvoiceHub separate-process execution (current implementation)
+
+The original Steps 1–4 above remain historical for the legacy runner. Configured InvoiceHub gate runs now use
+`backend/satra/isolated_runner.py`; they do not use the legacy in-process trusted path. The base commit must opt
+in through its frozen `.asent/config.json` SATRA `service: {"kind":"invoicehub_fastapi"}` field. This adapter is
+fixed by ASENT to `app.main:create_app(data_dir="/app-data", seed=True)`; no candidate shell or import expression
+controls process launch. A missing/unknown InvoiceHub adapter is INCONCLUSIVE. Non-InvoiceHub configured projects
+still use the earlier single-process runner and are labelled `LOWER_ASSURANCE`; that mode does not claim Fix 4's
+separate-process guarantee. Standalone SATRA execution is unchanged.
+
+Each trusted execution starts two containers from the immutable image ID recorded by the host:
+
+- **Application:** only `/app` (candidate or base `app/`, read-only), `/asent-app` (the fixed ASENT service
+  bootstrap, read-only), a per-execution bounded `/app-data` tmpfs, and a per-execution named UDS volume. No
+  trusted tests, pytest config, `/results`, candidate tests, host workspace, or Docker socket is mounted.
+- **Trusted runner:** `/trusted` (base trusted tests, pytest config and base trusted data, read-only), `/asent`
+  (trusted protocol client/plugin, read-only), its private `/results` directory (the sole writable results mount),
+  and the socket volume mounted read-only. It has no candidate source mount and no IP network.
+- Both use `--network none`, `docker/satra-seccomp.json`, `--read-only`, no-new-privileges, CPU/memory/PID/tmpfs
+  limits. The application bootstrap starts with only CHOWN/SETUID/SETGID/SETPCAP for socket ownership and UID
+  transition, removes these from the bounding set, then verifies the candidate process has zero effective,
+  permitted and bounding capabilities before importing `app.main`. The app runtime UID cannot traverse the
+  root-owned socket directory; the trusted runner has only supplementary GID 20001 and a read-only volume mount.
+  A runtime probe confirms access to `/trusted` and `/results` is denied and socket-path unlink is denied.
+
+The UDS channel uses version 1 length-prefixed UTF-8 JSON (12 MiB frame cap, 8 MiB body cap, 32 KiB header cap,
+5 second socket timeout). Each request carries gate run ID, application snapshot digest, role-specific execution ID,
+monotonic sequence and random request ID. The app rejects stale/out-of-order/replayed request identities; the
+runner validates exact response schema, those identities, status, headers and decoded body size. The protocol
+supports only bounded HTTP requests and one fixed archive-fixture age operation; it does not expose paths, shell,
+SQL text, or file read/write operations. The candidate controls application behavior and can return false or
+malformed responses; responses are untrusted and transport/protocol errors make the run unavailable, not a mutant
+kill or ACCEPT.
+
+The pytest plugin writes a test-ID manifest into the runner-only results mount. The host independently inventories
+the frozen InvoiceHub test functions using AST, compares expected IDs with the plugin manifest and JUnit test IDs,
+checks the exit/result consistency, and binds accepted evidence to run/snapshot/role/contract/suite/launch-config
+and immutable image IDs. Missing, duplicate, extra or mismatched IDs, unreadable results, pytest errors, timeout,
+startup failure, or transport errors are INCONCLUSIVE. App and runner containers and the socket volume are removed
+in `finally` paths; named role/run labels permit diagnosis if the Docker CLI itself is interrupted.
+
+The configured project oracle is accepted only when the base file exists, passes the existing safe preflight, and
+is byte-identical in the candidate. Only the base bytes are copied into the trusted runner. A changed or missing
+configured oracle is INCONCLUSIVE; candidate-authored oracle code is never executed as trusted evidence. The
+archive boundary test uses a narrow `fixture.age_invoice` RPC instead of opening SQLite in pytest.
+
+This isolates trusted test results from candidate Python process state; it does not prove arbitrary application
+code honest. Candidate code is the system under test and can deliberately return secure-looking behavior. SATRA's
+coverage contract, independent counterfactual, and bounded trusted tests remain necessary. The real Docker attack tests pass locally. The former strict xfail is now a regular test that preserves and
+reproduces the forgery on the explicitly lower-assurance legacy path; the InvoiceHub Docker attack test proves
+that the supported separate-process path cannot write trusted results.

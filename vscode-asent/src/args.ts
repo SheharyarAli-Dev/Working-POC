@@ -8,11 +8,11 @@ export function reportFile(folder: string): string {
   return path.join(folder, REPORT_NAME);
 }
 
-// `asent gate` with no --repository gates the repository containing the working directory (head HEAD).
-// --output-dir puts asent-report.json in the workspace folder, where `report` and the watcher look.
+// The development product gates a private snapshot of the current working tree, including staged, unstaged,
+// and non-ignored untracked files. --output-dir puts the report where `report` and the watcher look.
 // An empty base is left out: asent then picks the repository's default branch itself.
 export function gateArgs(folder: string, base: string): string[] {
-  const args = ["gate", "--json", `--output-dir=${folder}`];
+  const args = ["gate", "--json", "--head=WORKTREE", `--output-dir=${folder}`];
   const trimmed = base.trim();
   return trimmed ? [...args, `--base=${trimmed}`] : args;
 }

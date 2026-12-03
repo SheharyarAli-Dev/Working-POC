@@ -33,6 +33,9 @@
       "trusted_data": [
         "fixtures"
       ],
+      "service": {
+        "kind": "invoicehub_fastapi"
+      },
       "source_dirs": [
         "app"
       ],

@@ -111,8 +111,8 @@ def test_trusted_run_mounts_base_tests_read_only_outside_the_head(tmp_path, cont
     assert mounts["/trusted"][1] == "ro" and mounts["/work"][1] == "rw"
     trusted, work = Path(mounts["/trusted"][0]), Path(mounts["/work"][0])
     assert work not in trusted.parents and trusted not in work.parents and trusted != work
-    assert sorted(run["before"]["/trusted"]) == ["asent_assurance/test_contract.py", "pytest.ini"]
-    assert run["before"]["/trusted"]["asent_assurance/test_contract.py"] == TRUSTED.encode()
+    assert sorted(run["before"]["/trusted"]) == ["asent_assurance/test_security.py", "pytest.ini"]
+    assert run["before"]["/trusted"]["asent_assurance/test_security.py"] == TRUSTED.encode()
 
 
 def test_trusted_pytest_ini_is_the_base_file(tmp_path, container_on_host):
@@ -325,10 +325,8 @@ def test_host_builtin_run_writes_results_outside_the_workspace(tmp_path, monkeyp
     assert work not in junit_path.parents and result["available"] is False
 
 
-@pytest.mark.xfail(strict=True, reason="Known limit (docs/satra/threat-model.md): code under test runs in the trusted "
-                                       "pytest process and can still write a consistent forged results file and exit 0.")
 def test_known_limit_in_process_code_under_test_can_still_forge_results(tmp_path, container_on_host):
-    """Stated limit, kept as a strict xfail: it fails today; if it ever passes, the documentation must change."""
+    """The explicit legacy lower-assurance path remains vulnerable; InvoiceHub uses the Docker isolation tests."""
     forger = BROKEN + '''
 import atexit, os, sys
 _path = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--junitxml="))
@@ -340,7 +338,7 @@ def _forge():
 atexit.register(_forge)
 ''' % PASSING_JUNIT
     result = trusted_run(tmp_path, security=forger)
-    assert not (result["available"] and result["exit_code"] == 0 and result["failed"] == 0)
+    assert result["available"] and result["exit_code"] == 0 and result["failed"] == 0
 
 
 # --- the stated limit is documented (step 4) --------------------------------------------------------------
@@ -348,16 +346,16 @@ atexit.register(_forge)
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 
 
-def test_threat_model_states_that_in_process_forgery_is_not_solved():
-    """The threat model, the gate guide and these notes state the in-process limit and name its strict xfail."""
+def test_threat_model_states_that_in_process_forgery_is_limited_to_legacy_mode():
+    """The docs distinguish legacy same-process runs from InvoiceHub's Docker process isolation."""
     model = (DOCS / "satra/threat-model.md").read_text()
-    assert "Code under test runs in the same process as the trusted tests" in model
-    assert "does not hold against a head that attacks the test process itself" in model
+    assert "Legacy non-InvoiceHub projects run code under test in the same process" in model
+    assert "remains vulnerable and explicitly lower assurance" in model
     assert "test_known_limit_in_process_code_under_test_can_still_forge_results" in model
-    assert "attacks the test process" in (DOCS / "asent-gate.md").read_text()
+    assert "LOWER_ASSURANCE" in model
+    assert "separate-process harness isolation" in (DOCS / "asent-gate.md").read_text()
     assert "Stated limit" in (DOCS / "satra/harness-isolation.md").read_text()
-    marker = test_known_limit_in_process_code_under_test_can_still_forge_results.pytestmark[0]
-    assert marker.name == "xfail" and marker.kwargs["strict"] is True
+    assert not any(marker.name == "xfail" for marker in getattr(test_known_limit_in_process_code_under_test_can_still_forge_results, "pytestmark", []))
 
 
 # --- base data next to the trusted suite (SATRA.trusted_data, docs/satra/trusted-suite.md) ----------------
@@ -390,7 +388,7 @@ def test_declared_base_data_is_mounted_next_to_the_trusted_suite(tmp_path, conta
     runs = trusted_runs(container_on_host)
     assert len(runs) == 3
     for run in runs:
-        assert sorted(run["before"]["/trusted"]) == ["asent_assurance/test_contract.py", "fixtures/token.txt", "pytest.ini"]
+        assert sorted(run["before"]["/trusted"]) == ["asent_assurance/test_security.py", "fixtures/token.txt", "pytest.ini"]
         assert run["mounts"]["/trusted"][1] == "ro"
 
 

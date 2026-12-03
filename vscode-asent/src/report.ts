@@ -35,6 +35,7 @@ export interface Finding {
 }
 
 export interface GateReport {
+  runId: string | null;
   decision: Decision;
   exitCode: number | null;
   repository: string | null;
@@ -109,6 +110,7 @@ export function fromJson(value: unknown): GateReport {
   const cavrRecord = cavrId ? records.find((r) => r.evidence_id === cavrId) : undefined;
 
   return {
+    runId: str(value.run_id),
     decision: decision as Decision,
     exitCode: num(value.exit_code),
     repository: str(value.repository),
@@ -152,6 +154,15 @@ const EVIDENCE: Record<ModuleCard["key"], (d: Obj) => string[]> = {
   // backend/satra/gate_mode.py: details.findings[], details.oracle, details.executions{name: pytest result}
   SATRA(d) {
     const out: string[] = [];
+    if (isObj(d.test_selection)) {
+      const selection = d.test_selection;
+      const selected = strings(selection.selected_tests);
+      const requested = strings(selection.requested_tests);
+      const mode = selection.fallback === true ? "full-suite fallback" : "selected suite";
+      out.push(`PR-aware tests: ${mode}; requested ${requested.length}, running ${selected.length}`);
+      if (str(selection.reason)) out.push(`test selection: ${str(selection.reason)}`);
+      if (selected.length) out.push(`running tests: ${selected.join(", ")}`);
+    }
     for (const f of objs(d.findings)) {
       const tests = strings(f.tests);
       out.push(`${str(f.diagnosis) ?? "?"}: ` + (tests.length ? `failing test ${tests.join(", ")}` : str(f.reason) ?? ""));

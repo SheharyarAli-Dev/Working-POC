@@ -11,13 +11,13 @@ const STUB = path.join(__dirname, "..", "..", "..", "test", "stub", "asent");
 
 describe("argument lists", () => {
   it("gate: --json, the report next to the folder, and the base only when it is set", () => {
-    assert.deepStrictEqual(gateArgs("/w/repo", ""), ["gate", "--json", "--output-dir=/w/repo"]);
-    assert.deepStrictEqual(gateArgs("/w/repo", "  "), ["gate", "--json", "--output-dir=/w/repo"]);
-    assert.deepStrictEqual(gateArgs("/w/repo", "develop"), ["gate", "--json", "--output-dir=/w/repo", "--base=develop"]);
+    assert.deepStrictEqual(gateArgs("/w/repo", ""), ["gate", "--json", "--head=WORKTREE", "--output-dir=/w/repo"]);
+    assert.deepStrictEqual(gateArgs("/w/repo", "  "), ["gate", "--json", "--head=WORKTREE", "--output-dir=/w/repo"]);
+    assert.deepStrictEqual(gateArgs("/w/repo", "develop"), ["gate", "--json", "--head=WORKTREE", "--output-dir=/w/repo", "--base=develop"]);
   });
 
   it("a base that looks like an option stays one argument value (asent refuses it as a ref: REVIEW)", () => {
-    assert.deepStrictEqual(gateArgs("/w", "--repository=/etc"), ["gate", "--json", "--output-dir=/w", "--base=--repository=/etc"]);
+    assert.deepStrictEqual(gateArgs("/w", "--repository=/etc"), ["gate", "--json", "--head=WORKTREE", "--output-dir=/w", "--base=--repository=/etc"]);
   });
 
   it("shell metacharacters and spaces in paths are passed through unchanged, as one argument", () => {

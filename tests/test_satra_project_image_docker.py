@@ -37,7 +37,7 @@ def test_runner_image_has_only_pytest_and_its_dependencies(docker):
 
 # --- per-project gate images (real builds from PyPI; the build is the only step with network) ------
 
-from backend.satra import project_image  # noqa: E402
+from backend.satra import project_image, pytest_runner  # noqa: E402
 from test_satra_project_image import NUMPY_CP314_ONLY, base, policy  # noqa: E402
 
 SIX = {"name": "six", "version": "1.17.0", "ecosystem": "PyPI", "filename": "six-1.17.0-py2.py3-none-any.whl",
@@ -99,6 +99,11 @@ def test_real_gate_run_uses_an_approved_dependency_and_kills_the_mutant(docker, 
     assert [p["name"] for p in details["sandbox_image"]["packages"]] == ["six"]
     assert details["executions"]["trusted_counterfactual"]["failed"] >= 1
     assert all(run["backend"] == "docker" for run in details["executions"].values())
+    for run in details["executions"].values():
+        assert run["isolation"] == "container with network none and seccomp"
+        assert run["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
+        assert "--read-only" in run["command"] and "--cap-drop" in run["command"]
+        assert "--security-opt" in run["command"] and "no-new-privileges" in run["command"]
 
 
 def test_real_gate_run_cannot_import_an_unlocked_dependency(docker, tmp_path):
@@ -122,6 +127,9 @@ def test_real_gate_run_of_the_invoicehub_trusted_suite_passes_on_its_base(docker
     assert details["trusted_data"]["files"] == [{"path": "fixtures/invoice.pdf", "bytes": 749, "sha256": INVOICEHUB_PDF_SHA256}]
     assert len(details["sandbox_image"]["packages"]) == 16
     assert all(run["backend"] == "docker" for run in executions.values())
+    assert all(run["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
+               for run in executions.values())
+    assert all("seccomp" in run["isolation"] for run in executions.values())
 
 
 # --- trusted-run isolation in a real container (docs/satra/harness-isolation.md, step 5) -----------------

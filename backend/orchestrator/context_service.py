@@ -45,7 +45,10 @@ class ContextService:
         out=[];cavr=self.config.module('CAVR') if self.config is not None and self.config.valid else None
         if any(k in self.manifest for k in CAVR_MANIFESTS+(cavr.requirements_files if cavr else [])):out.append('CAVR')
         if any(k.endswith('.py') and not k.startswith('tests/') for k in self.manifest):out.append('SATRA')
-        if any(k.endswith('.tf') for k in self.manifest):out.append('SABLE')
+        # Terraform's JSON syntax is also a SABLE input surface. The analyzer currently
+        # fails closed on it, but the shared router must still invoke SABLE so the run
+        # cannot label a JSON-only Terraform change as "not applicable".
+        if any(k.endswith(('.tf', '.tf.json')) for k in self.manifest):out.append('SABLE')
         return out
     def applicability(self):
         # Run only analyzers whose inputs exist and that the base config enables. An invalid config runs nothing.

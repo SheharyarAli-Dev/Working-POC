@@ -4,6 +4,22 @@ from typing import Dict, Any, List, Optional
 from pathlib import Path
 
 
+def guard_oracle_with_baseline_health(oracle, baseline_healthy, baseline_reason):
+    """A positive oracle result is not meaningful unless trusted baseline tests pass."""
+    if baseline_healthy:
+        return oracle
+    explanation = "Trusted baseline is unhealthy; oracle result is INCONCLUSIVE and cannot support a positive diagnosis"
+    if baseline_reason:
+        explanation += ": " + baseline_reason
+    return {
+        **oracle,
+        "accepted": False,
+        "valid_counterfactual": False,
+        "diagnosis": "INCONCLUSIVE",
+        "reason": explanation,
+    }
+
+
 class DecisionEngine:
     """
     SATRA Phase 8: 7-Gate Matrix and Decision Engine.
@@ -71,12 +87,34 @@ class DecisionEngine:
         }
 
         # Gate 6: Oracle discrimination
-        oracle = context_dict.get("oracle", {})
-        g6_ok = oracle.get("accepted") and oracle.get("valid_counterfactual")
+        baseline_reason = ("baseline unavailable" if not base_res.get("available") else
+                           "%s passed, %s failed, %s errors" % (base_res.get("passed", 0),
+                                                                 base_res.get("failed", 0), base_res.get("errors", 0)))
+        oracle = guard_oracle_with_baseline_health(context_dict.get("oracle", {}), bool(g5_ok), baseline_reason)
+        candidate_executions = []
+        if context_dict.get("candidate_execution") is not None:
+            candidate_executions.append(("candidate", context_dict["candidate_execution"]))
+        candidate_executions.extend(("additional_%d" % index, result) for index, result in
+                                    enumerate(context_dict.get("additional_candidate_executions") or [], 1))
+        candidate_checks = [{"label": label, "passed": bool(
+            result.get("available") and result.get("exit_code") == 0 and result.get("passed", 0) > 0
+            and result.get("failed", 0) == 0 and result.get("errors", 0) == 0),
+            "available": result.get("available"), "exit_code": result.get("exit_code"),
+            "passed_tests": result.get("passed", 0), "failed_tests": result.get("failed", 0),
+            "errors": result.get("errors", 0), "reason": result.get("reason")}
+            for label, result in candidate_executions]
+        candidate_ok = all(check["passed"] for check in candidate_checks) if candidate_checks else None
+        g6_ok = bool(oracle.get("accepted") and oracle.get("valid_counterfactual") and candidate_ok is not False)
+        oracle_detail = oracle.get("reason", "Discriminates valid counterfactual without weakened assertions")
+        failed_candidate = next((check for check in candidate_checks if not check["passed"]), None)
+        if failed_candidate:
+            oracle_detail = "Candidate verification did not pass (%s): available=%s, exit=%s, passed=%s, failed=%s, errors=%s; %s" % (
+                failed_candidate["label"], failed_candidate["available"], failed_candidate["exit_code"],
+                failed_candidate["passed_tests"], failed_candidate["failed_tests"], failed_candidate["errors"], oracle_detail)
         results["gate6_oracle_discrimination"] = {
             "passed": bool(g6_ok),
             "diagnosis": oracle.get("diagnosis"),
-            "detail": oracle.get("reason", "Discriminates valid counterfactual without weakened assertions")
+            "detail": oracle_detail
         }
 
         # Gate 7: Repeatability
@@ -96,18 +134,6 @@ class DecisionEngine:
         blocked = not results["gate1_allowlist_validity"]["passed"] or not results["gate2_trusted_manifest_integrity"]["passed"]
         weakened = oracle.get("diagnosis") == "ORACLE_WEAKENED"
 
-        # Explicitly verify candidate execution if provided: must have executed and passed tests
-        cand_res = context_dict.get("candidate_execution")
-        if cand_res is not None:
-            cand_ok = bool(
-                cand_res.get("available")
-                and cand_res.get("exit_code") == 0
-                and cand_res.get("passed", 0) > 0
-                and cand_res.get("failed", 0) == 0
-            )
-            if not cand_ok:
-                all_passed = False
-
         if weakened or blocked:
             final_verdict = "BLOCK"
         elif all_passed:
@@ -119,6 +145,7 @@ class DecisionEngine:
             "final_verdict": final_verdict,
             "gates_passed": sum(1 for r in results.values() if r["passed"]),
             "gates_total": len(self.GATES),
+            "candidate_execution_checks": candidate_checks,
             "gate_results": results,
         }
 

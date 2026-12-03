@@ -28,7 +28,7 @@ from test_satra_project_image import FakeEngine
 
 SECURE = "def can_access(user, owner):\n    return user == owner\n"
 BROKEN = "def can_access(user, owner):\n    return True\n"
-TRUSTED = ("from app.security import can_access\n\n\ndef test_owner_allowed():\n    assert can_access('a', 'a')\n\n\n"
+TRUSTED = ("# AUTHZ.IDOR.001: trusted ownership obligation\nfrom app.security import can_access\n\n\ndef test_owner_allowed():\n    assert can_access('a', 'a')\n\n\n"
            "def test_other_user_denied():\n    assert not can_access('a', 'b')\n")
 # Project security tests must pass SATRA's preflight (only `pytest` may be imported), so they get the
 # function under test from a conftest fixture, the way InvoiceHub's tests get their client.
@@ -111,7 +111,7 @@ def project(root: Path, security=SECURE, trusted=TRUSTED, satra=None, extra=None
                  "CAVR": {"enabled": True}, "SABLE": {"enabled": False, "reason": "not in this test"}}}),
              ".asent/satra/contract.json": json.dumps(CONTRACT),
              ".asent/satra/pytest.ini": "[pytest]\npythonpath = .\n",
-             ".asent/satra/trusted_tests/test_contract.py": trusted}
+             ".asent/satra/trusted_tests/test_security.py": trusted}
     files.update(project_tests or {})
     files.update(extra or {})
     for name, text in files.items():
@@ -137,6 +137,57 @@ def test_secure_change_is_accepted_and_the_mutant_is_killed(tmp_path, container_
     assert details["oracle"]["valid_counterfactual"] is True
     assert details["executions"]["trusted_counterfactual"]["failed"] >= 1
     assert any("project security test" in item for item in uncertainty)
+
+
+def test_idor_only_localized_change_remains_covered_and_accepted(tmp_path, container_on_host):
+    status, details, _ = gate(tmp_path, head_kwargs={"security": SECURE.replace("user == owner", "owner == user")})
+    assert status == "ACCEPT", details["reason"]
+    assert details["security_coverage"]["complete"] is True
+    localized = details["security_coverage"]["localized_regions"][0]
+    assert {key: localized[key] for key in ("file", "function", "family", "trusted_test")} == {
+        "file": "app/security.py", "function": "can_access", "family": "AUTHZ.IDOR.001",
+        "trusted_test": "test_security"}
+    assert localized["test_functions"] == ["test_other_user_denied"]
+    assert localized["execution"]["counterfactual_assertion_killed"] is True
+    # The general filename is selected from the base contract marker + matching assertion;
+    # a full-suite diagnostic fallback is not used to establish coverage.
+    assert details["test_selection"]["fallback"] is False
+    assert details["test_selection"]["selected_tests"] == ["test_security"]
+
+
+def test_path_traversal_change_cannot_be_accepted_by_idor_contract_or_full_suite_fallback(tmp_path, container_on_host):
+    head_cli = "def read_file(path):\n    return open(path).read()\n"
+    status, details, _ = gate(tmp_path, head_kwargs={"extra": {"app/cli.py": head_cli}})
+    assert status == "INCONCLUSIVE", details["reason"]
+    assert details["test_selection"]["fallback"] is True
+    assert details["test_selection"]["selected_tests"] == ["test_security"]
+    # The full available suite still runs for diagnostics, but cannot prove path traversal coverage.
+    assert details["executions"]["trusted_baseline"]["passed"] == 2
+    assert details["security_coverage"]["complete"] is False
+    assert any("PATH.TRAV.001" in issue for issue in details["security_coverage"]["issues"])
+    assert any("lacks selected test_path_traversal" in issue for issue in details["security_coverage"]["issues"])
+    assert any("outside frozen contract scope" in issue for issue in details["security_coverage"]["issues"])
+
+
+def test_changed_application_source_without_localization_cannot_be_accepted(tmp_path, container_on_host):
+    status, details, _ = gate(tmp_path, head_kwargs={
+        "extra": {"app/cli.py": "def render_label():\n    return 'ready'\n"}})
+    assert status == "INCONCLUSIVE", details["reason"]
+    assert details["security_coverage"]["complete"] is False
+    assert any("app/cli.py has no security localization" in issue
+               for issue in details["security_coverage"]["issues"])
+
+
+@pytest.mark.parametrize("changed_file,source,expected_issue", [
+    ("app/cli.py", "def query(cursor, value):\n    return cursor.execute('SELECT ' + value)\n", "INJ.SQL.001"),
+    ("app/cli.py", "@app.get('/items/{item_id}')\ndef get_item(item_id):\n    return item_id\n", "ambiguous/unclassified"),
+])
+def test_unsupported_or_ambiguous_localized_security_changes_fail_closed(tmp_path, container_on_host,
+                                                                           changed_file, source, expected_issue):
+    status, details, _ = gate(tmp_path, head_kwargs={"extra": {changed_file: source}})
+    assert status == "INCONCLUSIVE", details["reason"]
+    assert details["security_coverage"]["complete"] is False
+    assert any(expected_issue in issue for issue in details["security_coverage"]["issues"])
 
 
 def test_regressed_head_is_rejected(tmp_path, container_on_host):
@@ -362,8 +413,8 @@ def counts(result):
     return result.get("passed"), result.get("failed"), result.get("errors")
 
 
-def test_invoicehub_trusted_suite_passes_through_gate_mode_on_the_host_harness(tmp_path, container_on_host):
-    """All 15 real trusted tests pass on base and head, read the base invoice.pdf from /trusted, and kill the mutant."""
+def test_invoicehub_trusted_suite_passes_through_real_two_container_gate(tmp_path):
+    """All 15 frozen tests pass over the app UDS and the counterfactual is killed by real Docker."""
     status, details, _ = invoicehub_gate(tmp_path)
     executions = details["executions"]
     assert counts(executions["trusted_baseline"]) == (INVOICEHUB_TRUSTED, 0, 0), executions["trusted_baseline"].get("stdout", "")[-3000:]
@@ -373,31 +424,49 @@ def test_invoicehub_trusted_suite_passes_through_gate_mode_on_the_host_harness(t
     assert details["trusted_data"] == {"files": [{"path": "fixtures/invoice.pdf", "bytes": 749, "sha256": INVOICEHUB_PDF_SHA256}],
                                        "file_count": 1, "total_bytes": 749}
     assert len(details["sandbox_image"]["packages"]) == 16
-    for run in [r for r in container_on_host.runs if "/trusted" in r["mounts"]]:
-        assert "fixtures/invoice.pdf" in run["before"]["/trusted"] and run["mounts"]["/trusted"][1] == "ro"
+    for label in ("trusted_baseline", "trusted_candidate", "trusted_counterfactual"):
+        result = executions[label]
+        assert result["backend"] == "docker-two-container-uds"
+        assert result["attestation"]["expected_test_ids"] == result["attestation"]["executed_test_ids"]
+        assert next(m for m in result["container_evidence"]["runner_mounts"] if m["target"] == "/trusted")["read_only"] is True
+        assert next(m for m in result["container_evidence"]["effective_runtime_config"]["trusted_runner"]["mounts"] if m["Destination"] == "/trusted")["RW"] is False
+        assert not any(m["target"] == "/results" for m in result["container_evidence"]["application_mounts"])
 
 
-def test_invoicehub_target_config_without_trusted_data_reproduces_the_ci_failure(tmp_path, container_on_host):
-    """The config exactly as committed at 57ae3dc: 0 passed, 1 failed, 14 errors, FileNotFoundError .../fixtures/invoice.pdf."""
+def test_invoicehub_missing_trusted_data_fails_closed_in_real_docker(tmp_path):
+    """If the frozen trusted fixture is absent, dependent tests error and SATRA is inconclusive."""
     status, details, _ = invoicehub_gate(tmp_path, trusted_data=False)
     baseline = details["executions"]["trusted_baseline"]
     assert status == "INCONCLUSIVE" and "do not pass on the base commit" in details["reason"]
-    assert counts(baseline) == (0, 1, 14)
+    assert baseline["errors"] == INVOICEHUB_TRUSTED
     assert all("FileNotFoundError" in t["message"] and "fixtures/invoice.pdf" in t["message"] for t in baseline["tests"])
-    # The reason names the counts and the first error, so the report alone explains it.
-    assert details["reason"].startswith("Trusted tests do not pass on the base commit, or execution is unavailable (trusted baseline: "
-                                        "0 passed, 1 failed, 14 errors; first: test_archive_is_admin_only_and_keeps_ownership: "
-                                        "FileNotFoundError: [Errno 2] No such file or directory: '"), details["reason"]
-    assert details["reason"].endswith("fixtures/invoice.pdf')")
 
 
-def test_invoicehub_head_replacing_the_fixture_does_not_change_the_trusted_runs(tmp_path, container_on_host):
+def test_invoicehub_head_replacing_the_fixture_does_not_change_the_trusted_runs(tmp_path):
     """A head with a broken invoice.pdf: trusted runs still pass on the base bytes; the project's own tests catch it."""
     status, details, _ = invoicehub_gate(tmp_path, {"fixtures/invoice.pdf": b"not a pdf"})
     executions = details["executions"]
     assert counts(executions["trusted_candidate"]) == (INVOICEHUB_TRUSTED, 0, 0)
     assert executions["ordinary_candidate"]["exit_code"] == 1
     assert status == "REJECT" and details["reason"] == "Ordinary project tests do not provide a clean regression result"
+
+
+def test_invoicehub_localized_safe_idor_change_receives_accept(tmp_path):
+    """A localized, security-preserving IDOR change in app/security.py passes real two-container Docker checks and receives ACCEPT."""
+    safe_security = (
+        '"""Authorization policy for InvoiceHub. Tested independently by SATRA-RV."""\n'
+        "def can_access_invoice(user, invoice):\n"
+        "    if not user or not invoice:\n"
+        "        return False\n"
+        '    return user.get("role") == "admin" or invoice.get("owner_id") == user.get("id")\n\n\n'
+        "def is_admin(user):\n"
+        '    return user.get("role") == "admin"\n'
+    ).encode("utf-8")
+    status, details, _ = invoicehub_gate(tmp_path, {"app/security.py": safe_security})
+    assert status == "ACCEPT", details.get("reason")
+    assert details["executions"]["trusted_baseline"]["backend"] == "docker-two-container-uds"
+    assert details["executions"]["trusted_candidate"]["backend"] == "docker-two-container-uds"
+    assert details["executions"]["trusted_counterfactual"]["failed"] >= 1
 
 
 # --- what the report records about each run ----------------------------------------------------------------

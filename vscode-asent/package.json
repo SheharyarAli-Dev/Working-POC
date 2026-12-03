@@ -50,6 +50,14 @@
         "title": "ASENT: Show report"
       },
       {
+        "command": "asent.refreshDashboard",
+        "title": "ASENT: Refresh integrated dashboard"
+      },
+      {
+        "command": "asent.selectRun",
+        "title": "ASENT: Select persisted run"
+      },
+      {
         "command": "asent.doctor",
         "title": "ASENT: Doctor"
       },
@@ -76,6 +84,12 @@
           "default": "",
           "scope": "resource",
           "markdownDescription": "Base branch for **ASENT: Run gate on this branch**. Empty: `asent gate` picks the repository's default branch itself (origin/HEAD, else `main`, else `master`)."
+        },
+        "asent.apiBaseUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8000",
+          "scope": "machine-overridable",
+          "markdownDescription": "Loopback URL for the local ASENT FastAPI service that stores gate runs, events and evidence. Only HTTP loopback addresses are accepted."
         }
       }
     }

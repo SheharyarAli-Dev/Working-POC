@@ -6,6 +6,7 @@ from backend.satra.contract_runner import (
     TRUST_DIR,
 )
 from backend.satra.decision_engine import DecisionEngine
+from backend.satra.decision_engine import guard_oracle_with_baseline_health
 from backend.satra.repair import propose
 
 
@@ -40,6 +41,37 @@ def test_decision_engine_blocks_on_weakened_oracle():
     evaluation = engine.evaluate_gates(context)
     assert evaluation["final_verdict"] == "BLOCK"
     assert not evaluation["gate_results"]["gate6_oracle_discrimination"]["passed"]
+
+
+def test_unhealthy_23_pass_2_fail_baseline_cannot_have_positive_oracle_diagnosis():
+    # Mirrors the reported run: the exact failing test names were not retained, so none are fabricated here.
+    baseline = {"available": True, "exit_code": 1, "passed": 23, "failed": 2, "errors": 0}
+    oracle = guard_oracle_with_baseline_health(
+        {"accepted": True, "valid_counterfactual": False, "diagnosis": "PRESERVED_WITHIN_MODEL",
+         "reason": "Counterfactual verdict was otherwise positive"},
+        baseline_healthy=False,
+        baseline_reason="trusted baseline: 23 passed, 2 failed, 0 errors",
+    )
+    assert oracle["accepted"] is False
+    assert oracle["valid_counterfactual"] is False
+    assert oracle["diagnosis"] == "INCONCLUSIVE"
+    assert "23 passed, 2 failed" in oracle["reason"]
+    result = DecisionEngine().evaluate_gates({
+        "allowlist_valid": True,
+        "manifest_valid": True,
+        "ast_localized": True,
+        "regions": [{"file": "app/security.py"}],
+        "contract": {"rule_id": "AUTHZ.IDOR.001"},
+        "baseline_execution": baseline,
+        "candidate_execution": {"available": True, "exit_code": 0, "passed": 23, "failed": 0},
+        "oracle": {"accepted": True, "valid_counterfactual": False,
+                   "diagnosis": "PRESERVED_WITHIN_MODEL", "reason": "Untrusted positive result"},
+        "repeat_execution": {"available": True, "exit_code": 0, "passed": 23, "failed": 0},
+    })
+    assert result["final_verdict"] == "REVIEW"
+    assert not result["gate_results"]["gate6_oracle_discrimination"]["passed"]
+    assert result["gate_results"]["gate6_oracle_discrimination"]["diagnosis"] == "INCONCLUSIVE"
+    assert "23 passed, 2 failed" in result["gate_results"]["gate6_oracle_discrimination"]["detail"]
 
 
 def test_decision_engine_evidence_bundle(tmp_path):
@@ -79,6 +111,25 @@ def test_rts_selection_known_regions():
         if stem != "test_authz_idor":
             assert info["selected"] is False
             assert "Pruned" in info["reason"]
+
+
+def test_rts_project_test_name_mismatch_falls_back_to_all_available_trusted_tests():
+    regions = [{"families": ["AUTHZ.IDOR.001"], "function": "can_access_invoice"}]
+    selected, selection_map, details = select_tests_for_regions(
+        regions, available_stems={"test_security", "test_archive"}, return_details=True)
+    assert selected == {"test_security", "test_archive"}
+    assert details["fallback"] is True
+    assert "test_authz_idor" in details["reason"]
+    assert all(row["selected"] for row in selection_map.values())
+    assert all("Fail-safe full-suite fallback" in row["reason"] for row in selection_map.values())
+
+
+def test_rts_project_suite_with_matching_names_stays_targeted():
+    regions = [{"families": ["AUTHZ.IDOR.001"], "function": "can_access_invoice"}]
+    selected, _, details = select_tests_for_regions(
+        regions, available_stems={"test_authz_idor", "test_archive"}, return_details=True)
+    assert selected == {"test_authz_idor"}
+    assert details["fallback"] is False
 
 
 def test_rts_safe_pruning_evidence_model(monkeypatch, tmp_path):

@@ -2,14 +2,15 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
+import ast
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from backend.config import ROOT
 from backend.satra.trust import TRUST_DIR, verify_manifest
+from backend.satra import pytest_runner
 
 
 def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
@@ -34,11 +35,14 @@ def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
 
     out_path = Path(output_dir) if output_dir else Path(tempfile.mkdtemp(prefix="satra-out-"))
     out_path.mkdir(parents=True, exist_ok=True)
-    engine = shutil.which("docker")
-    host_ok = os.environ.get("SATRA_ALLOW_HOST_EXEC") == "1"
-    if not engine and not host_ok:
-        return {"verdict": "INCONCLUSIVE", "reason": "Docker unavailable; refusing to execute candidate code on the host",
-                "tests": [], "sandboxed": False}
+    seccomp_args, seccomp_error = pytest_runner.get_seccomp_docker_args(True)
+    if seccomp_error:
+        return {"verdict": "INCONCLUSIVE", "reason": f"Required SATRA seccomp profile cannot be applied: {seccomp_error}",
+                "tests": [], "sandboxed": False, "seccomp_args": []}
+    engine = shutil.which("docker") or shutil.which("podman")
+    if not engine:
+        return {"verdict": "INCONCLUSIVE", "reason": "Docker/Podman unavailable; refusing to execute candidate code without required SATRA seccomp",
+                "tests": [], "sandboxed": False, "seccomp_args": []}
 
     junit_xml = out_path / "junit.xml"
     work_root = None
@@ -48,7 +52,7 @@ def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
         shutil.copytree(worktree_dir, work, ignore=shutil.ignore_patterns(".git", "__pycache__"))
         user_flag = ["-u", "%d:%d" % (os.getuid(), os.getgid())] if hasattr(os, "getuid") else []
         cmd = [engine, "run", "--rm", *user_flag, "--network", "none", "--read-only", "--cap-drop", "ALL",
-               "--security-opt", "no-new-privileges", "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
+               "--security-opt", "no-new-privileges", *seccomp_args, "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
                "--tmpfs", "/tmp:rw,nosuid,size=64m",
                "-v", str(work) + ":/work:rw", "-v", str(TRUST_DIR) + ":/trusted:ro", "-v", str(out_path) + ":/out:rw",
                "-w", "/work", "-e", "PYTHONPATH=/work", "-e", "PYTHONDONTWRITEBYTECODE=1",
@@ -56,18 +60,9 @@ def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
                "-c", "/trusted/trusted_pytest.ini", "--junitxml=/out/junit.xml", "--rootdir", "/trusted",
                "/trusted/" + test_rel_path]
         run_kwargs = {}
-    else:
-        cmd = [
-            sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
-            "-c", str(TRUST_DIR / "trusted_pytest.ini"),
-            f"--junitxml={junit_xml}",
-            "--rootdir", str(TRUST_DIR),
-            str(test_file)
-        ]
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        env["PYTHONPATH"] = str(worktree_dir)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        run_kwargs = {"cwd": str(worktree_dir), "env": env}
+    else:  # Required seccomp cannot be honored by an in-process host fallback.
+        return {"verdict": "INCONCLUSIVE", "reason": "Required SATRA seccomp profile is only supported by a Docker/Podman runner",
+                "tests": [], "sandboxed": False, "seccomp_args": []}
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **run_kwargs)
@@ -135,7 +130,11 @@ def run_contract_test(worktree_dir, test_rel_path, output_dir=None, timeout=30):
         "failed": sum(1 for t in tests if t["status"] == "FAIL"),
         "duration_ms": round((time.perf_counter() - start_time) * 1000, 2),
         "sandboxed": bool(engine),
-        "mode": "docker-hardened" if engine else "host-optin"
+        "mode": "container-hardened",
+        "backend": Path(engine).name,
+        "isolation": "container with network none and seccomp",
+        "seccomp_args": seccomp_args,
+        "command": cmd,
     }
 
 
@@ -148,7 +147,75 @@ FAMILY_TO_TEST = {
 }
 
 
-def select_tests_for_regions(regions):
+def _rule_test_functions(path, rule_id, contract):
+    """Return test functions that name a frozen rule and assert its configured obligation.
+
+    This is a conservative source-level selector, not proof of coverage: gate_mode also requires
+    the exact tests to pass on baseline/head and to fail by assertion on the counterfactual.
+    """
+    try:
+        source = Path(path).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, UnicodeError):
+        return []
+    lines = source.splitlines()
+    route = str(contract.get("route") or "")
+    method, _, route_path = route.partition(" ")
+    method = method.lower()
+    expected_status = contract.get("expected_status")
+    counterfactual = str((contract.get("counterfactual") or {}).get("target") or "")
+    target_name = counterfactual.rsplit("::", 1)[-1]
+
+    first_test_line = min((node.lineno for node in ast.walk(tree)
+                           if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and
+                           node.name.startswith("test_")), default=len(lines) + 1)
+    module_declares_rule = rule_id in "\n".join(lines[:first_test_line - 1])
+
+    def has_obligation_assertion(function):
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Assert):
+                continue
+            for part in ast.walk(node.test):
+                if isinstance(part, ast.Compare):
+                    left = part.left
+                    compares_status = (isinstance(left, ast.Attribute) and left.attr == "status_code" and
+                                       any((isinstance(value, ast.Constant) and value.value == expected_status) or
+                                           "denied_status" in (ast.get_source_segment(source, value) or "")
+                                           for value in part.comparators))
+                    if compares_status:
+                        for call in ast.walk(function):
+                            if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and
+                                    call.func.attr == method and call.args):
+                                request_path = ast.get_source_segment(source, call.args[0]) or ""
+                                if route_path and route_path.split("/{", 1)[0] in request_path:
+                                    return True
+                if (isinstance(part, ast.UnaryOp) and isinstance(part.op, ast.Not) and
+                        isinstance(part.operand, ast.Call)):
+                    call = part.operand
+                    if isinstance(call.func, ast.Name) and call.func.id == target_name and len(call.args) >= 2:
+                        return True
+        return False
+
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith("test_"):
+            continue
+        function_source = "\n".join(lines[node.lineno - 1:node.end_lineno])
+        declares_rule = rule_id in function_source or module_declares_rule
+        if declares_rule and has_obligation_assertion(node):
+            found.append(node.name)
+    return found
+
+
+def trusted_tests_for_contract(trusted_tests_dir, available_stems, contract):
+    """Map a frozen contract to qualifying functions in the frozen base trusted suite."""
+    directory = Path(trusted_tests_dir)
+    return {stem: functions for stem in sorted(set(available_stems))
+            if (functions := _rule_test_functions(directory / (stem + ".py"), contract.get("rule_id"), contract))}
+
+
+def select_tests_for_regions(regions, available_stems=None, return_details=False, contract=None,
+                             trusted_tests_dir=None):
     """
     Semantic AST & Route-Slicing Test Selection (PR-Aware RTS).
     Maps modified AST functions, decorators, and routes to required test families.
@@ -156,8 +223,12 @@ def select_tests_for_regions(regions):
       - selected_stems: set of test stems to execute
       - selection_map: dict of all families with selection status and reason
     """
-    all_test_files = sorted((TRUST_DIR / "trusted_tests").glob("test_*.py"))
-    all_stems = [f.stem for f in all_test_files]
+    if available_stems is None:
+        all_test_files = sorted((TRUST_DIR / "trusted_tests").glob("test_*.py"))
+        all_stems = [f.stem for f in all_test_files]
+    else:
+        all_stems = sorted({Path(stem).stem for stem in available_stems
+                            if isinstance(stem, (str, Path)) and Path(stem).stem.startswith("test_")})
 
     touched_families = set()
     touched_routes = set()
@@ -176,6 +247,17 @@ def select_tests_for_regions(regions):
         if fam in FAMILY_TO_TEST:
             selected_stems.add(FAMILY_TO_TEST[fam])
 
+    contract_tests = {}
+    if contract and trusted_tests_dir is not None:
+        contract_tests = trusted_tests_for_contract(trusted_tests_dir, all_stems, contract)
+        if contract.get("rule_id") in touched_families:
+            mapped_stem = FAMILY_TO_TEST.get(contract["rule_id"])
+            if mapped_stem not in all_stems and contract_tests:
+                selected_stems.discard(mapped_stem)
+                selected_stems.update(contract_tests)
+            elif mapped_stem in all_stems and mapped_stem not in contract_tests and contract_tests:
+                selected_stems.update(contract_tests)
+
     # If no specific family was directly tagged but routes were touched, map routes
     if not selected_stems and touched_routes:
         for route_path in touched_routes:
@@ -187,9 +269,19 @@ def select_tests_for_regions(regions):
             if "search" in route_path:
                 selected_stems.add("test_sqli")
 
-    # If completely empty (e.g. unknown refactor), fail safe to full suite
+    requested_stems = set(selected_stems)
+    fallback_reason = None
+    # A project may name its trusted tests differently from this selector's known family stems.
+    # Never let that mismatch prune every configured test (or a partial suite): run all base-trusted tests.
+    missing_stems = sorted(requested_stems - set(all_stems))
+    if missing_stems:
+        fallback_reason = "Mapped trusted test file(s) unavailable: " + ", ".join(missing_stems)
+        selected_stems = set(all_stems)
+
+    # If completely empty (e.g. unknown refactor), fail safe to full suite.
     if not selected_stems:
         selected_stems = set(all_stems)
+        fallback_reason = fallback_reason or "No trusted test family could be selected; run the complete suite"
 
     selection_map = {}
     for stem in all_stems:
@@ -201,11 +293,22 @@ def select_tests_for_regions(regions):
             if touched_functions:
                 reasons.append("Function modified: " + ", ".join(sorted(touched_functions)))
             reason = "; ".join(reasons) if reasons else "Selected by semantic contract slice"
+            if fallback_reason:
+                reason = "Fail-safe full-suite fallback (" + fallback_reason + ")"
         else:
             reason = "Pruned (no AST code intersection or route touched in PR)"
         selection_map[stem] = {"selected": is_sel, "reason": reason}
 
-    return selected_stems, selection_map
+    selection = {
+        "available_tests": all_stems,
+        "requested_tests": sorted(requested_stems),
+        "selected_tests": sorted(selected_stems),
+        "fallback": fallback_reason is not None,
+        "reason": fallback_reason or "Selected mapped trusted tests for the localized regions",
+        "contract_tests": {stem: functions for stem, functions in contract_tests.items() if stem in selected_stems},
+        "tests": selection_map,
+    }
+    return (selected_stems, selection_map, selection) if return_details else (selected_stems, selection_map)
 
 
 def trusted_suite(worktree_dir, output_dir, target_families=None):

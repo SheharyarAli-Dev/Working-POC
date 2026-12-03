@@ -609,7 +609,7 @@ async def execute_sable_pipeline(run_id: str, scenario: dict, obligation: dict):
         log(f"  candidate: {k} ({cm['resources'][k]['type']})")
 
     publish_event(run_id, 2, "C", "Normalization",
-                  "normalize.complete", "DONE", {
+                  "normalize.complete", "UNKNOWN" if unsupported else "DONE", {
                       "step_index": 2,
                       "baseline_resources": list(bm["resources"].keys()),
                       "candidate_resources": list(cm["resources"].keys()),
@@ -618,11 +618,21 @@ async def execute_sable_pipeline(run_id: str, scenario: dict, obligation: dict):
                       "baseline_graph": bm["graph"],
                       "candidate_graph": cm["graph"],
                       "unsupported_constructs": unsupported,
-                      "message": f"Normalized {len(bm['resources'])} baseline and {len(cm['resources'])} candidate resources.",
-                      "plain_explanation": "Terraform HCL parsed and resolved. Local variables, module exports and references all flattened to canonical addresses.",
+                      "message": (f"Normalization is incomplete: {'; '.join(unsupported)}" if unsupported else
+                                  f"Normalized {len(bm['resources'])} baseline and {len(cm['resources'])} candidate resources."),
+                      "plain_explanation": ("Unsupported Terraform input prevents a complete security model; SABLE returns UNKNOWN." if unsupported else
+                                            "Terraform HCL parsed and resolved. Local variables, module exports and references all flattened to canonical addresses."),
                       "logs": list(logs)
                   })
     await asyncio.sleep(0.5)
+
+    if unsupported:
+        verdict = "UNKNOWN"
+        reason = "Terraform parsing is incomplete: " + "; ".join(unsupported)
+        log("  UNKNOWN: " + reason)
+        _finalize(run_id, verdict, obligation, bm, cm, None, None, None, None, {},
+                  baseline_sha, candidate_sha, diff_lines, logs, start, scenario, reason=reason)
+        return
 
     # ─── STEP 3b: Obligation model ────────────────────────────────────────────
     log(f"Step 3b: Loading obligation. Baseline predicate: {principal} → {asset} via {actions}")
@@ -911,6 +921,7 @@ async def execute_sable_pipeline(run_id: str, scenario: dict, obligation: dict):
         "run_id": run_id,
         "scenario_id": scenario["id"],
         "obligation": obligation,
+        "unsupported_constructs": bm.get("errors", []) + cm.get("errors", []),
         "baseline_sha256": baseline_sha,
         "candidate_sha256": candidate_sha,
         "chosen_successor": target,
@@ -988,7 +999,7 @@ async def execute_sable_pipeline(run_id: str, scenario: dict, obligation: dict):
 
 
 def _finalize(run_id, verdict, obligation, bm, cm, target, b_auth, c_auth, hyp, tool_results,
-              baseline_sha, candidate_sha, diff_lines, logs, start, scenario):
+              baseline_sha, candidate_sha, diff_lines, logs, start, scenario, reason=None):
     wording = {
         "PRESERVED": "Within the supported Terraform / AWS S3 / IAM model, this obligation remained preserved on the identified successor.",
         "REGRESSED": "Demonstrated security-boundary regression under the stated policy model.",
@@ -1003,6 +1014,8 @@ def _finalize(run_id, verdict, obligation, bm, cm, target, b_auth, c_auth, hyp, 
         "verdict": verdict, "wording": wording,
         "asent_mapping": asent_mapping, "decision_hash": decision_hash,
         "obligation": obligation,
+        "reason": reason,
+        "unsupported_constructs": bm.get("errors", []) + cm.get("errors", []),
     }
     proof = {
         "run_id": run_id, "scenario_id": scenario["id"],

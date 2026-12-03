@@ -33,6 +33,12 @@ describe("parseReport on real gate reports", () => {
     assert.strictEqual(report.findings.length, 0, "an ACCEPT has nothing for the Problems tab");
   });
 
+  it("retains the backend run ID so the API evidence is matched without guessing", () => {
+    const raw = fixtureJson("reports", "accept.json");
+    raw.run_id = "run-bound-to-backend";
+    assert.strictEqual(fromJson(raw).runId, "run-bound-to-backend");
+  });
+
   it("ACCEPT: CAVR key evidence names the verified package with its real SHA-256", () => {
     const report = parseReport(fixtureText("reports", "accept.json"));
     const evidence = card(report, "CAVR").evidence.join("\n");
@@ -92,6 +98,23 @@ describe("parseReport on real gate reports", () => {
     const evidence = row.evidence.join("\n");
     assert.match(evidence, /APPLICATION_REGRESSION: failing test test_other_user_denied/);
     assert.match(evidence, /trusted_candidate: \d+ passed, [1-9]\d* failed/);
+  });
+
+  it("shows PR-aware test selection and fail-safe full-suite fallback", () => {
+    const raw = fixtureJson("reports", "accept.json");
+    const evidenceId = "test-satra-selection";
+    raw.modules.SATRA = { ...raw.modules.SATRA, assessed: true, evidence_id: evidenceId, result: "pass", status: "VERIFIED" };
+    raw.assurance.evidence.push({ evidence_id: evidenceId, analyzer: "SATRA", details: { test_selection: {
+      available_tests: ["test_security", "test_invoice"],
+      requested_tests: ["test_authz_idor"],
+      selected_tests: ["test_security", "test_invoice"],
+      fallback: true,
+      reason: "Mapped trusted test file(s) unavailable: test_authz_idor",
+    } } });
+    const evidence = card(fromJson(raw), "SATRA").evidence.join("\n");
+    assert.match(evidence, /PR-aware tests: full-suite fallback; requested 1, running 2/);
+    assert.match(evidence, /test selection: Mapped trusted test file\(s\) unavailable/);
+    assert.match(evidence, /running tests: test_security, test_invoice/);
   });
 });
 

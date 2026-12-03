@@ -3,9 +3,9 @@ import difflib
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
+from backend.satra import pytest_runner
 
 from backend.satra.counterfactuals import mutate_candidate_worktree
 
@@ -57,16 +57,20 @@ def check_static_test_integrity(base_test_text, cand_test_text, file_name="tests
 
 
 def run_tests_in_worktree(worktree_dir, test_targets):
-    """Run pytest on a worktree inside the hardened sandbox (network none, read-only root,
-    cap-drop ALL, resource limits). Host execution is refused unless SATRA_ALLOW_HOST_EXEC=1."""
-    engine = shutil.which("docker")
+    """Run untrusted tests in Docker/Podman with the required SATRA seccomp profile."""
+    seccomp_args, seccomp_error = pytest_runner.get_seccomp_docker_args(True)
+    if seccomp_error:
+        return {"exit_code": None, "stdout": "", "passed": False, "backend": "none",
+                "reason": f"Required SATRA seccomp profile cannot be applied: {seccomp_error}", "seccomp_args": []}
+    engine = shutil.which("docker") or shutil.which("podman")
+    backend = Path(engine).name if engine else "none"
     if engine:
         with tempfile.TemporaryDirectory(prefix="satra-run-") as tmp:
             work = Path(tmp) / "project"
             shutil.copytree(worktree_dir, work, ignore=shutil.ignore_patterns(".git", "__pycache__"))
             user_flag = ["-u", "%d:%d" % (os.getuid(), os.getgid())] if hasattr(os, "getuid") else []
             cmd = [engine, "run", "--rm", *user_flag, "--network", "none", "--read-only",
-                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges", *seccomp_args,
                    "--memory", "512m", "--cpus", "1", "--pids-limit", "64",
                    "--tmpfs", "/tmp:rw,nosuid,size=64m", "-v", str(work) + ":/work:rw", "-w", "/work",
                    "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", "PYTHONPATH=/work",
@@ -75,17 +79,14 @@ def run_tests_in_worktree(worktree_dir, test_targets):
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
             except subprocess.TimeoutExpired:
-                return {"exit_code": None, "stdout": "", "passed": False, "backend": "docker", "reason": "timeout"}
-            return {"exit_code": proc.returncode, "stdout": proc.stdout, "passed": proc.returncode == 0, "backend": "docker"}
-    if os.environ.get("SATRA_ALLOW_HOST_EXEC") != "1":
-        return {"exit_code": None, "stdout": "", "passed": False, "backend": "none",
-                "reason": "Docker unavailable; refusing to execute untrusted code on the host"}
-    cmd = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", *test_targets]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["PYTHONPATH"] = str(worktree_dir)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run(cmd, cwd=str(worktree_dir), env=env, capture_output=True, text=True, timeout=30)
-    return {"exit_code": proc.returncode, "stdout": proc.stdout, "passed": proc.returncode == 0, "backend": "host-optin"}
+                return {"exit_code": None, "stdout": "", "passed": False, "backend": backend,
+                        "reason": "timeout", "seccomp_args": seccomp_args}
+            return {"exit_code": proc.returncode, "stdout": proc.stdout, "passed": proc.returncode == 0,
+                    "backend": backend, "isolation": "container with network none and seccomp",
+                    "seccomp_args": seccomp_args, "command": cmd}
+    return {"exit_code": None, "stdout": "", "passed": False, "backend": "none",
+            "reason": "Docker/Podman unavailable; refusing to execute untrusted code without required SATRA seccomp",
+            "seccomp_args": []}
 
 
 def judge_counterfactual_oracles(baseline_dir, candidate_dir, operator_name="MUT_AUTHZ_IDOR_RETURN_TRUE"):

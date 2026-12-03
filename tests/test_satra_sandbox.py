@@ -175,10 +175,14 @@ def test_seccomp_profile_validation_success():
             assert "args" in entry and len(entry["args"]) > 0
             assert entry["args"][0]["op"] == "SCMP_CMP_MASKED_EQ"
 
-    # Strict security properties: no ptrace, no privilege changes
-    forbidden = {"ptrace", "setuid", "setgroups", "setreuid", "setregid"}
+    # The InvoiceHub application bootstrap needs these syscalls to create its UDS and
+    # change to its unprivileged UID/GID. The application drops all capabilities before
+    # importing candidate code; the Docker regression verifies CapEff/CapPrm/CapBnd=0.
+    # These syscalls alone must therefore not be mistaken for effective privilege.
+    forbidden = {"ptrace", "setreuid", "setregid"}
     found_forbidden = all_allowed.intersection(forbidden)
     assert not found_forbidden, f"Profile contains forbidden syscalls: {found_forbidden}"
+    assert {"setuid", "setgid", "setgroups", "setresuid", "setresgid"} <= all_allowed
 
 
 def test_seccomp_profile_validation_missing_file(tmp_path):
@@ -205,6 +209,23 @@ def test_seccomp_profile_validation_missing_keys(tmp_path):
     path, err = pytest_runner.validate_seccomp_profile(missing_keys)
     assert path is None
     assert "missing defaultAction or syscalls" in err
+
+
+def test_seccomp_profile_validation_unreadable_file(tmp_path, monkeypatch):
+    profile = tmp_path / "profile.json"
+    profile.write_text('{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}')
+    monkeypatch.setattr(pytest_runner.os, "access", lambda path, mode: False)
+    resolved, err = pytest_runner.validate_seccomp_profile(profile)
+    assert resolved is None
+    assert "not readable" in err
+
+
+def test_seccomp_profile_validation_rejects_invalid_action(tmp_path):
+    profile = tmp_path / "invalid-action.json"
+    profile.write_text('{"defaultAction":"SCMP_ACT_NOT_REAL","syscalls":[]}')
+    resolved, err = pytest_runner.validate_seccomp_profile(profile)
+    assert resolved is None
+    assert "invalid defaultAction" in err
 
 
 def test_seccomp_docker_args_when_disabled(monkeypatch):
@@ -274,6 +295,13 @@ def test_run_pytest_fails_closed_on_invalid_seccomp_profile(tmp_path, monkeypatc
     assert "Seccomp security check failed" in result["reason"]
 
 
+def test_run_pytest_fails_closed_when_required_seccomp_has_no_container(tmp_path, monkeypatch):
+    monkeypatch.setattr(pytest_runner, "availability", lambda: {"docker": {"available": False}, "podman": {"available": False}})
+    result = pytest_runner.run_pytest(tmp_path, tmp_path / "out", seccomp=True)
+    assert result["available"] is False
+    assert "cannot be applied without Docker or Podman" in result["reason"]
+
+
 def test_run_pytest_generates_seccomp_docker_arguments(tmp_path, monkeypatch):
     """run_pytest includes --security-opt seccomp=... alongside all existing isolation flags."""
     captured_cmd = []
@@ -316,6 +344,100 @@ def test_run_pytest_generates_seccomp_docker_arguments(tmp_path, monkeypatch):
     assert "seccomp" in result["isolation"]
 
 
+def test_legacy_contract_runner_uses_required_seccomp_profile(tmp_path, monkeypatch):
+    from subprocess import CompletedProcess
+    from backend.satra import contract_runner
+
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    output = tmp_path / "contract-output"
+    monkeypatch.setattr(contract_runner, "verify_manifest", lambda: {"valid": True, "reason": "ok"})
+    monkeypatch.setattr(contract_runner.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        (output / "junit.xml").write_text('<testsuites><testsuite><testcase classname="trusted" name="test_auth"/></testsuite></testsuites>')
+        return CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(contract_runner.subprocess, "run", fake_run)
+    result = contract_runner.run_contract_test(candidate, "trusted_tests/test_authz_idor.py", output)
+    command = captured["command"]
+    assert result["verdict"] == "SATISFIED"
+    assert result["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
+    assert result["backend"] == "docker"
+    assert "--network" in command and command[command.index("--network") + 1] == "none"
+    assert "--read-only" in command and "--cap-drop" in command
+    assert f"seccomp={pytest_runner.SECCOMP_PROFILE}" in command
+
+
+def test_legacy_contract_runner_fails_closed_without_container_even_with_host_opt_in(tmp_path, monkeypatch):
+    from backend.satra import contract_runner
+
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    monkeypatch.setattr(contract_runner, "verify_manifest", lambda: {"valid": True, "reason": "ok"})
+    monkeypatch.setattr(contract_runner.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("SATRA_ALLOW_HOST_EXEC", "1")
+    monkeypatch.setattr(contract_runner.subprocess, "run", lambda *_a, **_k: pytest.fail("must not execute on host"))
+    result = contract_runner.run_contract_test(candidate, "trusted_tests/test_authz_idor.py", tmp_path / "out")
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert result["sandboxed"] is False
+    assert "without required SATRA seccomp" in result["reason"]
+
+
+def test_legacy_contract_runner_fails_closed_when_seccomp_profile_is_invalid(tmp_path, monkeypatch):
+    from backend.satra import contract_runner
+
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    monkeypatch.setattr(contract_runner, "verify_manifest", lambda: {"valid": True, "reason": "ok"})
+    monkeypatch.setattr(contract_runner.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(pytest_runner, "get_seccomp_docker_args", lambda _required: ([], "profile invalid"))
+    monkeypatch.setattr(contract_runner.subprocess, "run", lambda *_a, **_k: pytest.fail("must not run without seccomp"))
+    result = contract_runner.run_contract_test(candidate, "trusted_tests/test_authz_idor.py", tmp_path / "out")
+    assert result["verdict"] == "INCONCLUSIVE"
+    assert "profile invalid" in result["reason"]
+
+
+def test_live_pipeline_runner_fails_closed_when_seccomp_profile_is_invalid(tmp_path, monkeypatch):
+    from backend.satra import test_validator
+
+    monkeypatch.setattr(pytest_runner, "get_seccomp_docker_args", lambda _required: ([], "profile invalid"))
+    monkeypatch.setattr(test_validator.shutil, "which", lambda _name: "/usr/bin/docker")
+    monkeypatch.setattr(test_validator.subprocess, "run", lambda *_a, **_k: pytest.fail("must not run without seccomp"))
+    result = test_validator.run_tests_in_worktree(tmp_path, ["tests"])
+    assert result["passed"] is False and result["backend"] == "none"
+    assert "profile invalid" in result["reason"]
+
+
+def test_live_pipeline_runner_does_not_use_host_opt_in_without_container(tmp_path, monkeypatch):
+    from backend.satra import test_validator
+
+    monkeypatch.setattr(test_validator.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("SATRA_ALLOW_HOST_EXEC", "1")
+    monkeypatch.setattr(test_validator.subprocess, "run", lambda *_a, **_k: pytest.fail("must not run on host"))
+    result = test_validator.run_tests_in_worktree(tmp_path, ["tests"])
+    assert result["passed"] is False and result["backend"] == "none"
+    assert "without required SATRA seccomp" in result["reason"]
+
+
+def test_live_pipeline_runner_uses_real_docker_seccomp_profile(tmp_path, docker_available):
+    from backend.satra import test_validator
+
+    if not docker_available:
+        pytest.skip("Docker unavailable")
+    candidate = tmp_path / "candidate"
+    (candidate / "tests").mkdir(parents=True)
+    (candidate / "tests" / "test_safe.py").write_text("def test_safe():\n    assert True\n")
+    result = test_validator.run_tests_in_worktree(candidate, ["tests"])
+    assert result["backend"] == "docker"
+    assert result["exit_code"] == 0 and result["passed"] is True
+    assert result["seccomp_args"] == ["--security-opt", f"seccomp={pytest_runner.SECCOMP_PROFILE}"]
+    assert "seccomp" in result["isolation"]
+    assert f"seccomp={pytest_runner.SECCOMP_PROFILE}" in result["command"]
+
+
 def test_real_docker_seccomp_profile_starts_and_runs_python(docker_available):
     """Real Docker daemon executes Python cleanly under SATRA's seccomp profile with all isolation flags."""
     if not docker_available:
@@ -339,27 +461,31 @@ def test_real_docker_seccomp_profile_starts_and_runs_python(docker_available):
     assert "seccomp-container-ok" in res.stdout
 
 
-def test_real_docker_seccomp_trusted_run_passes(docker_available, tmp_path):
-    """Real Docker run of the InvoiceHub trusted test suite passes completely with seccomp enabled."""
+def test_real_docker_legacy_trusted_run_passes_under_seccomp(docker_available, tmp_path):
+    """The legacy single-container pytest runner still works for a simple trusted test."""
     if not docker_available:
         pytest.skip("Docker not available")
-    ih = ROOT / "demo_project/InvoiceHub"
-    trusted_data = {"fixtures/invoice.pdf": (ih / "fixtures/invoice.pdf").read_bytes()}
+    project = tmp_path / "project"
+    project.mkdir()
+    trusted = tmp_path / "trusted_tests"
+    trusted.mkdir()
+    (trusted / "test_smoke.py").write_text("def test_smoke():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+    pytest_ini = tmp_path / "pytest.ini"
+    pytest_ini.write_text("[pytest]\n", encoding="utf-8")
     res = pytest_runner.run_pytest(
-        ih,
+        project,
         tmp_path / "out",
         selected="all",
         trusted=True,
-        trusted_tests_dir=ih / ".asent/satra/trusted_tests",
-        pytest_ini=ih / "pytest.ini",
-        image="asent-sandbox:local",
-        trusted_data=trusted_data,
+        trusted_tests_dir=trusted,
+        pytest_ini=pytest_ini,
+        image="asent-satra-runner:local",
         seccomp=True
     )
     assert res["available"] is True, res.get("reason")
     assert res["exit_code"] == 0, f"stdout: {res.get('stdout')}\nstderr: {res.get('stderr')}"
     assert res["isolation"] == "container with network none and seccomp"
-    assert len(res["tests"]) == 10
+    assert len(res["tests"]) == 1
     assert all(t["status"] == "PASS" for t in res["tests"])
 
 
