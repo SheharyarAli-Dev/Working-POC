@@ -756,27 +756,50 @@ async def execute_sable_pipeline(run_id: str, scenario: dict, obligation: dict):
     tool_results = {}
 
     # Terraform validate (if available, run against candidate)
-    tf_available = tools_available.get("terraform", {}).get("available", False)
+    tf_info = tools_available.get("terraform", {})
+    tf_available = tf_info.get("available", False)
+    tf_bin = tf_info.get("path") or "terraform"
     if tf_available:
+        import os
         import subprocess
+        from backend import config as _cfg
         with tempfile.TemporaryDirectory() as tmpdir:
             for fname, content in candidate_tf.items():
                 fp = Path(tmpdir) / fname
                 fp.parent.mkdir(parents=True, exist_ok=True)
                 fp.write_text(content)
             try:
-                p = subprocess.run(
-                    ["terraform", "validate"],
-                    cwd=tmpdir, capture_output=True, text=True, timeout=20
+                cache_dir = Path(_cfg.DATA) / "tf-plugin-cache"
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                tf_env = {**os.environ, "TF_PLUGIN_CACHE_DIR": str(cache_dir), "TF_IN_AUTOMATION": "1"}
+                init_proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [tf_bin, "init", "-backend=false", "-input=false", "-no-color"],
+                    cwd=tmpdir, env=tf_env, capture_output=True, text=True, timeout=120
                 )
-                tool_results["terraform_validate"] = {
-                    "available": True, "real_tool": True,
-                    "exit_code": p.returncode,
-                    "stdout": p.stdout[:2000],
-                    "stderr": p.stderr[:500],
-                    "claim": "terraform validate on candidate"
-                }
-                log(f"  terraform validate: exit={p.returncode}")
+                if init_proc.returncode != 0:
+                    tool_results["terraform_validate"] = {
+                        "available": True, "real_tool": True,
+                        "exit_code": init_proc.returncode,
+                        "stdout": init_proc.stdout[:1000],
+                        "stderr": init_proc.stderr[:1000],
+                        "claim": "terraform init failed before validate"
+                    }
+                    log(f"  terraform init: exit={init_proc.returncode}")
+                else:
+                    p = await asyncio.to_thread(
+                        subprocess.run,
+                        [tf_bin, "validate", "-no-color"],
+                        cwd=tmpdir, env=tf_env, capture_output=True, text=True, timeout=60
+                    )
+                    tool_results["terraform_validate"] = {
+                        "available": True, "real_tool": True,
+                        "exit_code": p.returncode,
+                        "stdout": p.stdout[:2000],
+                        "stderr": p.stderr[:500],
+                        "claim": "terraform validate on candidate"
+                    }
+                    log(f"  terraform validate: exit={p.returncode}")
             except Exception as e:
                 tool_results["terraform_validate"] = {
                     "available": False, "real_tool": False,

@@ -1,8 +1,25 @@
+import os
 import shutil
 import sys
 import importlib.util
 import subprocess
 from functools import lru_cache
+from pathlib import Path
+
+
+def resolve_terraform():
+    configured = os.environ.get("ASENT_TERRAFORM_BIN")
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    on_path = shutil.which("terraform")
+    if on_path:
+        return on_path
+    user_local = Path.home() / ".local" / "bin" / "terraform"
+    if user_local.is_file() and os.access(user_local, os.X_OK):
+        return str(user_local)
+    return None
 
 @lru_cache(maxsize=1)
 def strace_status(path):
@@ -15,7 +32,8 @@ def strace_status(path):
 def availability():
     out={}
     for name in ('git','strace','docker','podman','terraform','checkov','bandit','semgrep','ollama','bpftrace'):
-        path=shutil.which(name);out[name]={'available':bool(path),'path':path}
+        path=resolve_terraform() if name=='terraform' else shutil.which(name)
+        out[name]={'available':bool(path),'path':path}
     for name in ('docker','podman'):
         if out[name]['available']:
             try:
@@ -29,8 +47,9 @@ def availability():
     return out
 
 def optional_scan(tool,path):
-    if not shutil.which(tool):return {'available':False,'tool':tool,'reason':'Optional backend unavailable'}
-    commands={'checkov':['checkov','-d',str(path),'--framework','terraform','--output','json','--quiet','--skip-download'], 'terraform':['terraform','fmt','-check','-recursive',str(path)]}
+    binary=resolve_terraform() if tool=='terraform' else shutil.which(tool)
+    if not binary:return {'available':False,'tool':tool,'reason':'Optional backend unavailable'}
+    commands={'checkov':[binary,'-d',str(path),'--framework','terraform','--output','json','--quiet','--skip-download'], 'terraform':[binary,'fmt','-check','-recursive',str(path)]}
     try:
         p=subprocess.run(commands[tool],capture_output=True,text=True,timeout=40)
         return {'available':True,'tool':tool,'exit_code':p.returncode,'stdout':p.stdout[:30000],'stderr':p.stderr[:2000],'claim':'format check only' if tool=='terraform' else 'candidate scanner evidence'}

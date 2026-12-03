@@ -47,6 +47,20 @@ def terraform_env(tmp_path_factory):
     return binary, env
 
 
+from backend.integrations import tooling
+
+
+def test_resolve_terraform_finds_configured_or_user_local_binary(tmp_path, monkeypatch):
+    fake_tf = tmp_path / "terraform"
+    fake_tf.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_tf.chmod(0o755)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("ASENT_TERRAFORM_BIN", str(fake_tf))
+    assert tooling.resolve_terraform() == str(fake_tf)
+    assert tooling.availability()["terraform"]["available"] is True
+    assert tooling.availability()["terraform"]["path"] == str(fake_tf)
+
+
 @pytest.mark.parametrize("fixture_dir", FIXTURES, ids=[str(p.relative_to(ROOT)) for p in FIXTURES])
 def test_sable_fixture_passes_terraform_init_and_validate(fixture_dir: Path, tmp_path: Path, terraform_env):
     binary, env = terraform_env
