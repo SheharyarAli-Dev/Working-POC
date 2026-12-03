@@ -113,6 +113,74 @@ def test_real_gate_run_cannot_import_an_unlocked_dependency(docker, tmp_path):
     assert status == "INCONCLUSIVE" and "do not pass on the base commit" in details["reason"]
 
 
+def _satra_diag(executions, status, details, label):
+    """Bounded structured diagnostic for a SATRA execution, defensive against missing fields.
+
+    Includes no secrets, credentials, or unrelated sensitive data. Tails are bounded.
+    """
+    rec = {}
+    if not isinstance(executions, dict):
+        executions = {}
+    for key in (label,):
+        r = executions.get(key) or {}
+        if not isinstance(r, dict):
+            r = {}
+        ce = r.get("container_evidence") or {}
+        if not isinstance(ce, dict):
+            ce = {}
+        att = r.get("attestation") or {}
+        if not isinstance(att, dict):
+            att = {}
+        cleanup = ce.get("cleanup") or {}
+        if not isinstance(cleanup, dict):
+            cleanup = {}
+        erc = ce.get("effective_runtime_config") or {}
+        if not isinstance(erc, dict):
+            erc = {}
+        tr = erc.get("trusted_runner") or {}
+        if not isinstance(tr, dict):
+            tr = {}
+        tests = r.get("tests") or []
+        if not isinstance(tests, list):
+            tests = []
+        rec[key] = {
+            "available": r.get("available"),
+            "exit_code": r.get("exit_code"),
+            "passed": r.get("passed"),
+            "failed": r.get("failed"),
+            "errors": r.get("errors"),
+            "skipped": r.get("skipped"),
+            "reason": (r.get("reason") or "")[:500] if isinstance(r.get("reason"), str) else r.get("reason"),
+            "backend": r.get("backend"),
+            "tests": tests[:50],
+            "test_count": len(tests),
+            "stdout_tail": (r.get("stdout") or "")[-2000:] if isinstance(r.get("stdout"), str) else "",
+            "stderr_tail": (r.get("stderr") or "")[-2000:] if isinstance(r.get("stderr"), str) else "",
+            "cleanup_confirmed": ce.get("cleanup_confirmed"),
+            "clean_stop": ce.get("clean_stop"),
+            "pre_cleanup_result": r.get("pre_cleanup_result"),
+            "cleanup_error": (r.get("cleanup_error") or "")[:500] if isinstance(r.get("cleanup_error"), str) else r.get("cleanup_error"),
+            "cleanup_confirmed_resources": cleanup.get("confirmed"),
+            "cleanup_clean_stop": cleanup.get("clean_stop"),
+            "cleanup_resources": cleanup.get("resources"),
+            "shutdown_log_path": ce.get("shutdown_log"),
+            "shutdown_log_text": (ce.get("shutdown_log_text") or "")[-1000:] if isinstance(ce.get("shutdown_log_text"), str) else None,
+            "effective_runtime_config_verified": erc.get("verified"),
+            "trusted_runner_verified": tr.get("verified"),
+            "attestation": att,
+            "seccomp_sha256": att.get("seccomp_sha256"),
+            "execution_role": att.get("execution_role"),
+            "run_id": att.get("run_id"),
+            "snapshot_id": att.get("snapshot_id"),
+            "app_snapshot_digest": att.get("app_snapshot_digest"),
+            "copied_app_snapshot_digest": att.get("copied_app_snapshot_digest"),
+            "expected_test_ids": att.get("expected_test_ids"),
+            "executed_test_ids": att.get("executed_test_ids"),
+            "app_isolation_probe": ce.get("application_isolation_probe"),
+        }
+    return rec.get(label, {})
+
+
 def test_real_gate_run_of_the_invoicehub_trusted_suite_passes_on_its_base(docker, tmp_path):
     """asent-target-invoicehub's real trusted suite (15 tests, reads fixtures/invoice.pdf) in its real 16-wheel gate
     image, for a .gitignore-only head: the run that gave INCONCLUSIVE before SATRA.trusted_data (docs/satra/trusted-suite.md)."""
@@ -123,7 +191,13 @@ def test_real_gate_run_of_the_invoicehub_trusted_suite_passes_on_its_base(docker
     assert counts(executions["trusted_baseline"]) == (INVOICEHUB_TRUSTED, 0, 0), executions["trusted_baseline"].get("stdout", "")[-3000:]
     assert counts(executions["trusted_candidate"]) == (INVOICEHUB_TRUSTED, 0, 0)
     assert executions["trusted_counterfactual"]["failed"] + executions["trusted_counterfactual"]["errors"] >= 1
-    assert status == "ACCEPT", details["reason"]
+    assert status == "ACCEPT", json.dumps({
+        "reason": details.get("reason"),
+        "status": status,
+        "sandbox_image": {k: details.get("sandbox_image", {}).get(k) for k in ("status", "reason", "build_log_tail")},
+        "test_on_secure_baseline": _satra_diag(executions, status, details, "test_on_secure_baseline"),
+        "test_baseline_repeat": _satra_diag(executions, status, details, "test_baseline_repeat"),
+    }, indent=2, default=str)
     assert details["trusted_data"]["files"] == [{"path": "fixtures/invoice.pdf", "bytes": 749, "sha256": INVOICEHUB_PDF_SHA256}]
     assert len(details["sandbox_image"]["packages"]) == 16
     assert all(run["backend"] in ("docker", "docker-two-container-uds") for run in executions.values())
