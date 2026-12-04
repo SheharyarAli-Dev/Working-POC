@@ -123,10 +123,15 @@
     {
       "names": [
         "bind",
+        "accept",
+        "accept4",
         "connect",
         "getpeername",
         "getsockname",
         "sendto",
+        "send",
+        "recv",
+        "listen",
         "setsockopt",
         "socket"
       ],
@@ -171,8 +176,14 @@
     },
     {
       "names": [
+        "chown",
         "ftruncate",
         "truncate",
+        "setgid",
+        "setgroups",
+        "setresgid",
+        "setresuid",
+        "setuid",
         "sigaltstack",
         "fallocate",
         "fchown",

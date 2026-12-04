@@ -1,8 +1,9 @@
 # ASENT for VS Code
 
-Shows the decision of the installed `asent` command (ACCEPT / REVIEW / BLOCK) inside VS Code. The extension
-only runs `asent` with `--json` and displays what it printed: it re-implements no check, stores no token or
-data, and sends nothing anywhere. `asent` is always started with an argument list, never through a shell.
+Shows the shared ASENT decision (ACCEPT / REVIEW / BLOCK) and persisted run evidence inside VS Code. The
+extension runs `asent` with `--json` and reads run history, events and evidence from the local FastAPI service
+(default `http://127.0.0.1:8000`). API requests are restricted to HTTP loopback origins; the extension stores
+no token or evidence. `asent` is always started with an argument list, never through a shell.
 
 ## Install from the VSIX
 
@@ -23,18 +24,21 @@ Needs VS Code 1.95 or newer.
 | Command | Runs | Notes |
 |---|---|---|
 | ASENT: Init project | `asent init --json --repository=<folder>` | Writes a starter `.asent/` (every gate decision is REVIEW until it is reviewed). Trusted folders only. |
-| ASENT: Run gate on this branch | `asent gate --json --output-dir=<folder> [--base=<asent.baseBranch>]` | Head is `HEAD`. Shows the panel, status bar and Problems. One run at a time; cancellable. Trusted folders only. |
+| ASENT: Run gate on this branch | `asent gate --json --head=WORKTREE --output-dir=<folder> [--base=<asent.baseBranch>]` | Gates a private snapshot of staged, unstaged and non-ignored untracked files without changing the Git index. Shows the panel, status bar and Problems. One run at a time; cancellable. Trusted folders only. |
 | ASENT: Show report | `asent report --json --file=<folder>/asent-report.json` (in your home folder) | Opens the panel. Works in untrusted folders. |
+| ASENT: Refresh integrated dashboard | Reads the current report and refreshes its exact persisted backend run, events and evidence. | Does not rerun analyzers. |
+| ASENT: Select persisted run | Reads this repository's backend run history and opens the selected run's evidence. | Historical runs are not relabeled as current; trigger type is not inferred. |
 | ASENT: Doctor | `asent doctor --json` (in your home folder) | Lists what is missing, with asent's own `fix:` lines, in the **ASENT** output. |
 | ASENT: Open web dashboard | `asent dashboard --json` | Opens the `http://127.0.0.1:PORT/` it prints (nothing else). One process at a time; it stops with **ASENT: Stop dashboard** or when the window closes. Trusted folders only. |
 | ASENT: Stop dashboard | (stops the process above) | Stops only the dashboard this window started. Works in untrusted folders. |
 
 ## What you see
 
-- **Panel**: a big ACCEPT / REVIEW / BLOCK banner with the reasons, one card each for CAVR, SATRA-RV and SABLE
-  (result, status, reason, key evidence from the module's evidence record), the base and head commits and the
-  config digest, all from `asent-report.json`. It runs no script (strict Content-Security-Policy, nothing loaded
-  from anywhere) and uses VS Code's theme colours, so it follows light, dark and high-contrast themes.
+- **Panel**: the persisted shared decision, exact run ID, candidate snapshot, repository, module evidence, backend
+  events, integrity binding, bounded claim and recent run history. CAVR package evidence, SATRA trusted execution
+  and counterfactual evidence, and SABLE obligation/resource/authorization evidence come from FastAPI's existing
+  run/evidence/report endpoints. The report-file ID must match the backend run; otherwise the view says they differ.
+  The webview runs no script and loads no resources; all report/evidence text is HTML-escaped and theme-aware.
 - **Status bar**: `ASENT: <decision>` of the last report (warning background for REVIEW, error for BLOCK); click
   it to open the panel. It also updates when `asent gate` in a terminal rewrites `asent-report.json`.
 - **Problems**: CAVR findings at the file the report names (e.g. `requirements.txt`). Where the report also gives

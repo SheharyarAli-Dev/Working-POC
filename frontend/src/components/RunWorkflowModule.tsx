@@ -1,8 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   ShieldCheck, RefreshCw, Play, Package, Network, ShieldAlert,
   GitCommit, XCircle, AlertTriangle
 } from 'lucide-react';
+import { loadWorkflowRunData, loadWorkflowRuns, startWorkflowPolling, type WorkflowRun } from './runWorkflowApi';
 
 interface Scenario {
   id: string;
@@ -15,37 +16,96 @@ export const RunWorkflowModule: React.FC = () => {
   const [scenarios, setScenarios] = useState<Scenario[]>([]);
   const [selectedScenario, setSelectedScenario] = useState<string>('safe');
   const [currentRun, setCurrentRun] = useState<any>(null);
+  const [runs, setRuns] = useState<WorkflowRun[]>([]);
+  const [selectedRunId, setSelectedRunId] = useState('');
   const [moduleEvidence, setModuleEvidence] = useState<any[]>([]);
   const [events, setEvents] = useState<any[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(true);
+  const [historyError, setHistoryError] = useState('');
+  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
   const [selectedWorkflowStage, setSelectedWorkflowStage] = useState('snapshot');
+  const historyBusy = useRef(false);
+  const mounted = useRef(false);
+  const selectedRunIdRef = useRef('');
+  const selectionRequest = useRef(0);
+  const selectedRunLoad = useRef<{ runId: string; promise: Promise<void> } | null>(null);
+
+  const loadSelectedRun = async (runId: string) => {
+    if (selectedRunLoad.current?.runId === runId) return selectedRunLoad.current.promise;
+    const request = ++selectionRequest.current;
+    const promise = loadWorkflowRunData(fetch, runId).then((data) => {
+      if (!mounted.current || request !== selectionRequest.current || selectedRunIdRef.current !== runId) return;
+      setCurrentRun(data.run);
+      setEvents(data.events);
+      setModuleEvidence(data.evidence);
+    });
+    const tracked = promise.finally(() => {
+      if (selectedRunLoad.current?.promise === tracked) selectedRunLoad.current = null;
+    });
+    selectedRunLoad.current = { runId, promise: tracked };
+    return tracked;
+  };
+
+  const refreshHistory = async () => {
+    if (historyBusy.current) return;
+    historyBusy.current = true;
+    setHistoryLoading(true);
+    setHistoryError('');
+    try {
+      const nextRuns = await loadWorkflowRuns(fetch);
+      if (!mounted.current) return;
+      setRuns(nextRuns);
+      const runId = selectedRunIdRef.current || nextRuns[0]?.run_id || '';
+      if (runId && !selectedRunIdRef.current) {
+        selectedRunIdRef.current = runId;
+        setSelectedRunId(runId);
+      }
+      if (runId) await loadSelectedRun(runId);
+      else {
+        setCurrentRun(null);
+        setEvents([]);
+        setModuleEvidence([]);
+      }
+      if (mounted.current) setLastRefreshed(new Date());
+    } catch (error) {
+      if (mounted.current) setHistoryError(error instanceof Error ? error.message : 'Could not refresh run history');
+    } finally {
+      historyBusy.current = false;
+      if (mounted.current) setHistoryLoading(false);
+    }
+  };
+
+  const selectRun = async (runId: string) => {
+    selectedRunIdRef.current = runId;
+    setSelectedRunId(runId);
+    setCurrentRun(null);
+    setEvents([]);
+    setModuleEvidence([]);
+    setHistoryError('');
+    setHistoryLoading(true);
+    try {
+      await loadSelectedRun(runId);
+      if (mounted.current) setLastRefreshed(new Date());
+    } catch (error) {
+      if (mounted.current) setHistoryError(error instanceof Error ? error.message : 'Could not load this run');
+    } finally {
+      if (mounted.current) setHistoryLoading(false);
+    }
+  };
 
   useEffect(() => {
+    mounted.current = true;
     fetch('/api/scenarios')
       .then((r) => r.json())
       .then((data) => setScenarios(data))
       .catch((e) => console.error(e));
-
-    fetch('/api/runs')
-      .then((r) => r.json())
-      .then(async (runs) => {
-        if (runs && runs.length > 0) {
-          const run = runs[0];
-          setCurrentRun(run);
-          const [evidenceResult, eventsResult] = await Promise.allSettled([
-            fetch(`/api/runs/${run.run_id}/evidence`).then((r) => r.ok ? r.json() : []),
-            fetch(`/api/runs/${run.run_id}/events`).then((r) => r.ok ? r.json() : null)
-          ]);
-          if (evidenceResult.status === 'fulfilled') setModuleEvidence(evidenceResult.value);
-          else {
-            setModuleEvidence([]);
-            console.error(evidenceResult.reason);
-          }
-          if (eventsResult.status === 'fulfilled' && eventsResult.value) setEvents(eventsResult.value);
-          else if (eventsResult.status === 'rejected') console.error(eventsResult.reason);
-        }
-      })
-      .catch((e) => console.error(e));
+    void refreshHistory();
+    const stopPolling = startWorkflowPolling(refreshHistory, 5000);
+    return () => {
+      mounted.current = false;
+      stopPolling();
+    };
   }, []);
 
   const triggerRun = async () => {
@@ -61,6 +121,9 @@ export const RunWorkflowModule: React.FC = () => {
       });
       if (res.ok) {
         const run = await res.json();
+        selectedRunIdRef.current = run.run_id;
+        setSelectedRunId(run.run_id);
+        setRuns((existing) => [run, ...existing.filter((item) => item.run_id !== run.run_id)]);
         setCurrentRun(run);
         setModuleEvidence([]);
         setEvents([]);
@@ -156,7 +219,11 @@ export const RunWorkflowModule: React.FC = () => {
     return event.data?.reason || event.data?.status || 'Persisted event';
   };
   const cavrEvidence = evidenceFor('CAVR');
+  const satraEvidence = evidenceFor('SATRA');
   const sableEvidence = evidenceFor('SABLE');
+  const satraDetails = satraEvidence?.details || {};
+  const satraExecutions = satraDetails.executions || {};
+  const satraSelection = satraDetails.test_selection || {};
   const sableStatus = sableEvidence?.status ?? 'PENDING';
   const sableStartEvent = [...events].reverse().find((event) =>
     event.kind === 'module.started' && event.data?.module === 'SABLE'
@@ -276,6 +343,36 @@ export const RunWorkflowModule: React.FC = () => {
         </button>
       </div>
 
+      <section aria-label="Persisted run history" style={{ margin: '12px 0 18px', padding: 14, border: '1px solid #dce6e9', borderRadius: 12, background: '#fff' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+          <div>
+            <strong>Persisted run history</strong>
+            <div role="status" aria-live="polite" style={{ marginTop: 4, color: historyError ? '#a33a32' : '#718894', fontSize: 12 }}>
+              {historyError ? `Refresh failed: ${historyError}` : historyLoading ? 'Loading runs and selected-run evidence…' : lastRefreshed ? `Updated ${lastRefreshed.toLocaleTimeString()}. Checks for new runs every 5 seconds.` : 'Waiting for run history.'}
+            </div>
+          </div>
+          <button type="button" onClick={() => void refreshHistory()} disabled={historyLoading} aria-label="Refresh run history">
+            <RefreshCw size={14} /> {historyLoading ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
+        {historyLoading && runs.length === 0 ? <p role="status">Loading run history…</p> : runs.length === 0 ? <p>No persisted runs are available yet.</p> :
+          <div role="listbox" aria-label="Run history" style={{ display: 'flex', gap: 8, overflowX: 'auto', padding: '12px 0 2px' }}>
+            {runs.map((run) => <button
+              type="button"
+              role="option"
+              aria-selected={selectedRunId === run.run_id}
+              key={run.run_id}
+              onClick={() => void selectRun(run.run_id)}
+              style={{ minWidth: 190, padding: '9px 11px', border: selectedRunId === run.run_id ? '1px solid #318469' : '1px solid #dce6e9', borderRadius: 8, background: selectedRunId === run.run_id ? '#eff8f4' : '#fff', textAlign: 'left', cursor: 'pointer' }}
+            >
+              <strong style={{ display: 'block' }}>{run.final_decision || 'REVIEW'} · {run.lifecycle || 'UNKNOWN'}</strong>
+              <small style={{ display: 'block', marginTop: 4 }}>{run.scenario || 'ASENT run'} · {run.mode || 'mode unavailable'}</small>
+              <code style={{ display: 'block', marginTop: 4 }}>{run.run_id}</code>
+              {run.created_at && <small>{new Date(run.created_at).toLocaleString()}</small>}
+            </button>)}
+          </div>}
+      </section>
+
       <section className="workflow-live-panel" aria-label="Live workflow execution" aria-live="polite">
         <div className="workflow-live-heading">
           <div><span className={'workflow-live-dot' + (currentRun && !workflowFinished ? ' running' : '')} />
@@ -318,8 +415,40 @@ export const RunWorkflowModule: React.FC = () => {
         </div>
         <div className="workflow-proof-modules">
           <div className="workflow-module-scene cavr-scene"><div className="module-scene-head"><strong>CAVR · PACKAGE ASSURANCE</strong><span>{moduleStatus('CAVR')}</span></div><div className="package-chain">{cavrNodes.length ? cavrNodes.map((node: any, i: number) => <React.Fragment key={`${node.name}-${i}`}><div className="package-node"><b>{node.cache_hit ? '↻' : '⬡'}</b><strong>{node.name}</strong><small>{node.version}</small></div>{i < cavrNodes.length - 1 && <i className="package-link"/>}</React.Fragment>) : <div className="package-empty">Package evidence appears after CAVR completes.</div>}</div><small className="module-scene-foot">{lastEvent('cavr.cache_hit') ? `Verified cache hit · ${lastEvent('cavr.cache_hit').data?.package || 'package'}` : cavrEvidence ? 'Current snapshot package evidence recorded' : 'No current CAVR evidence'}</small></div>
-          <div className="workflow-module-scene satra-scene"><div className="module-scene-head"><strong>SATRA · TEST COMPARISON</strong><span>{moduleStatus('SATRA')}</span></div><div className="satra-test-grid">{(satraTestEvents.length ? satraTestEvents.slice(0,4) : ['trusted_baseline','trusted_candidate','ordinary_candidate','trusted_counterfactual'].map((label) => ({data:{label,available:null}}))).map((event: any) => {const d=event.data || {}; const state=d.available === false ? 'unavailable' : d.available ? d.exit_code === 0 ? 'passed' : 'failed' : 'pending'; return <div className={`satra-test-cell ${state}`} key={d.label}><span>{state === 'passed' ? '✓' : state === 'failed' ? '×' : state === 'unavailable' ? '–' : '·'}</span><strong>{String(d.label || '').replaceAll('_',' ')}</strong><small>{state === 'unavailable' ? 'Not run' : state === 'pending' ? 'Awaiting run' : state === 'passed' ? 'Passed' : 'Failed'}</small></div>;})}</div><small className="module-scene-foot">{satraTestEvents.find((event) => event.data?.available === false)?.data?.reason || (satraTestEvents.length ? 'Statuses from SATRA test_result events' : 'Test availability and results appear from SATRA events')}</small></div>
+          <div className="workflow-module-scene satra-scene"><div className="module-scene-head"><strong>SATRA · TEST COMPARISON</strong><span>{moduleStatus('SATRA')}</span></div><div className="satra-test-grid">{satraTestEvents.length ? satraTestEvents.slice(0,4).map((event: any) => {const d=event.data || {}; const state=d.available === false ? 'unavailable' : d.available ? d.exit_code === 0 ? 'passed' : 'failed' : 'pending'; return <div className={`satra-test-cell ${state}`} key={d.label}><span>{state === 'passed' ? '✓' : state === 'failed' ? '×' : state === 'unavailable' ? '–' : '·'}</span><strong>{String(d.label || '').replaceAll('_',' ')}</strong><small>{state === 'unavailable' ? 'Not run' : state === 'pending' ? 'Awaiting run' : state === 'passed' ? 'Passed' : 'Failed'}</small></div>;}) : <div className="package-empty">No SATRA test execution events recorded for this run.</div>}</div><small className="module-scene-foot">{satraTestEvents.find((event) => event.data?.available === false)?.data?.reason || (satraTestEvents.length ? 'Statuses from this shared run’s SATRA events' : 'No execution result is inferred without a persisted event.')}</small></div>
         </div>
+        <section className="boundary-card" aria-label="Shared SATRA execution evidence" style={{ marginTop: 18 }}>
+          <div className="b-header">
+            <span className="b-icon violet"><ShieldAlert size={16} /></span><strong>SHARED SATRA EXECUTION EVIDENCE</strong>
+            <span className="badge">{satraEvidence?.status || 'NO CURRENT EVIDENCE'}</span>
+          </div>
+          {!satraEvidence ? <p className="b-meta">No current SATRA evidence is bound to this run.</p> : <>
+            <div className="b-meta">Run <code>{currentRun?.run_id}</code> · candidate snapshot <code>{satraEvidence.candidate_snapshot || 'Not recorded'}</code> · {satraEvidence.integrity_valid ? 'integrity valid' : 'integrity invalid or unavailable'} · evidence belongs to the selected shared run.</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 10, marginTop: 12 }}>
+              {Object.entries(satraExecutions).map(([label, raw]: [string, any]) => <div key={label} style={{ border: '1px solid #dce6e9', borderRadius: 8, padding: 10 }}>
+                <strong>{label.replaceAll('_', ' ')}</strong>
+                <div className="b-meta">{raw?.available === false ? 'Unavailable' : raw?.exit_code === 0 ? 'PASS' : raw?.exit_code === 1 ? 'FAIL' : 'Not recorded'} · {raw?.passed ?? 'Not recorded'} passed · {raw?.failed ?? 'Not recorded'} failed · {raw?.errors ?? 'Not recorded'} errors · {raw?.skipped ?? 'Not recorded'} skipped</div>
+                <div className="b-meta">Engine: {raw?.backend || 'Not recorded'} · isolation: {raw?.isolation || 'Not recorded'}</div>
+                {(raw?.tests || []).filter((test: any) => ['FAIL', 'ERROR'].includes(test.status)).map((test: any) => <div className="b-meta" key={test.name}><strong>{test.status}</strong> <code>{test.name}</code>: {test.message || 'No failure detail recorded'}</div>)}
+              </div>)}
+            </div>
+            <div className="b-meta" style={{ marginTop: 12 }}><strong>Trusted test selection:</strong> {satraSelection.selected_tests?.length ? satraSelection.selected_tests.join(', ') : 'Not recorded'} · {satraSelection.fallback === true ? `FULL-SUITE FALLBACK — ${satraSelection.reason || 'selector fallback recorded'}` : satraSelection.fallback === false ? `TARGETED — ${satraSelection.reason || 'selector mapping recorded'}` : 'Selection mode not recorded'}.</div>
+            <div className="b-meta"><strong>Baseline:</strong> {satraExecutions.trusted_baseline?.passed ?? 'Not recorded'} passed / {satraExecutions.trusted_baseline?.failed ?? 'Not recorded'} failed · <strong>Candidate:</strong> {satraExecutions.trusted_candidate?.passed ?? 'Not recorded'} passed / {satraExecutions.trusted_candidate?.failed ?? 'Not recorded'} failed · <strong>Ordinary project tests:</strong> {satraExecutions.ordinary_candidate?.passed ?? 'Not recorded'} passed / {satraExecutions.ordinary_candidate?.failed ?? 'Not recorded'} failed.</div>
+            <div className="b-meta"><strong>Counterfactual:</strong> {satraDetails.oracle?.diagnosis || 'Not recorded'} · valid {satraDetails.oracle?.valid_counterfactual === true ? 'yes' : satraDetails.oracle?.valid_counterfactual === false ? 'no' : 'not recorded'} · {satraDetails.oracle?.reason || 'No oracle explanation recorded'}.</div>
+            <div className="b-meta"><strong>Primary contract:</strong> {satraDetails.primary_contract?.family ? `${satraDetails.primary_contract.family} (${satraDetails.primary_contract.subject} · ${satraDetails.primary_contract.action})` : 'Not recorded'}.</div>
+            <div className="b-meta"><strong>Baseline expectation:</strong> {satraDetails.oracle?.expected_baseline_violation ? `Expected ${Array.isArray(satraDetails.oracle.expected_baseline_violation.families) ? satraDetails.oracle.expected_baseline_violation.families.join(', ') : 'baseline violation'}` : 'Not recorded'} · {satraDetails.evaluation?.gate_results?.gate5_sandbox_baseline_pass?.passed === true ? 'gate 5 passed' : satraDetails.evaluation?.gate_results?.gate5_sandbox_baseline_pass?.passed === false ? 'gate 5 failed' : 'gate 5 state not recorded'}.</div>
+            <div className="b-meta"><strong>Runtime evidence:</strong> {satraDetails.runtime_evidence_verified === true ? 'DOCKER RUNTIME VERIFIED' : satraDetails.runtime_evidence_verified === false ? 'DOWNGRADED — runtime not verified' : 'Not recorded'} · assurance {satraDetails.assurance || 'Not recorded'}.</div>
+            <div className="b-meta"><strong>Sandbox limits:</strong> timeout {satraDetails.sandbox_limits?.timeout_seconds ?? 'Not recorded'} s · memory {satraDetails.sandbox_limits?.memory ?? 'Not recorded'} · CPU {satraDetails.sandbox_limits?.cpus ?? 'Not recorded'} · container user and PID limit are recorded in the per-execution command only.</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 8, marginTop: 10 }}>
+              {Object.entries(satraExecutions).map(([label, raw]: [string, any]) => {
+                const command: string[] = raw?.command || [];
+                const argument = (name: string) => { const index = command.indexOf(name); return index >= 0 ? command[index + 1] : null; };
+                const seccomp = (raw?.seccomp_args || []).find((value: string) => value.startsWith('seccomp='));
+                return <div className="b-meta" key={`${label}-controls`}><strong>{label.replaceAll('_', ' ')} controls:</strong> network {argument('--network') === 'none' ? 'none' : 'Not recorded'} · filesystem {command.includes('--read-only') ? 'root read-only' : 'Not recorded'} · user {argument('--user') || 'Not recorded'} · CPU {argument('--cpus') || 'Not recorded'} · memory {argument('--memory') || 'Not recorded'} · PID limit {argument('--pids-limit') || 'Not recorded'} · seccomp {seccomp ? seccomp.slice('seccomp='.length) : 'NOT RECORDED'}.</div>;
+              })}
+            </div>
+          </>}
+        </section>
         <div className="workflow-live-modules">
           {['CAVR', 'SABLE', 'SATRA'].map((module) => {
             const state = moduleRunState(module);

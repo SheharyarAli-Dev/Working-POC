@@ -24,6 +24,11 @@ def parse(root):
         # Limit recursion and reject repeated folders so module cycles cannot expand indefinitely.
         if depth>5 or folder in visited:errors.append('Recursive/deep module unsupported');return
         visited.add(folder)
+        # Terraform supports both native HCL and JSON configuration, including JSON
+        # override files. JSON and override precedence are not modeled here: record
+        # every such input as unsupported rather than silently omitting it.
+        for f in sorted(folder.glob('*.tf.json')):
+            errors.append(f'{f.relative_to(root).as_posix()}: Terraform JSON/override semantics are unsupported; this input was not analyzed')
         for f in sorted(folder.glob('*.tf')):
             try:data=load_hcl(f.read_text())
             except Exception as e:errors.append(f'{f.name}: {e}');continue

@@ -56,11 +56,13 @@ def test_demo_fixture_config_is_valid_and_mirrors_its_legacy_policy():
 
 def test_demo_fixture_trusted_tests_are_the_bundled_satra_tests():
     tests = DEMO / ".asent/satra/trusted_tests"
-    pairs = {"conftest.py": "trusted_fixtures.py", "test_security.py": "trusted_security.py",
-             "test_functional.py": "trusted_functional.py"}
-    assert sorted(p.name for p in tests.iterdir()) == sorted(pairs)
+    pairs = {"test_security.py": "trusted_security.py", "test_functional.py": "trusted_functional.py"}
+    expected_files = sorted(["conftest.py", *pairs.keys(), "test_archive.py"])
+    assert sorted(p.name for p in tests.iterdir()) == expected_files
+    assert "asent_satra_client" in (tests / "conftest.py").read_text(encoding="utf-8")
     for copy, original in pairs.items():
         assert (tests / copy).read_bytes() == (ROOT / "backend/satra" / original).read_bytes(), copy
+    assert (tests / "test_archive.py").read_text(encoding="utf-8").strip()
 
 
 def test_demo_scenario_run_freezes_the_fixture_config(tmp_path):

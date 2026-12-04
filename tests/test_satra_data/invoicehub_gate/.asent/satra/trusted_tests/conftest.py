@@ -2,12 +2,9 @@
 
 SATRA copies this directory to <project>/asent_assurance/, so parents[1] is the project root.
 """
-from pathlib import Path
-
 import pytest
-from fastapi.testclient import TestClient
-
-from app.main import create_app
+from pathlib import Path
+from asent_satra_client import IsolatedClient
 
 PASSWORD = "demo-password"  # create_app(seed=True) seeds alice, bob (user) and admin (admin) with it
 PDF = Path(__file__).resolve().parents[1] / "fixtures" / "invoice.pdf"
@@ -36,8 +33,13 @@ def upload_fixture():
 
 
 @pytest.fixture(scope="module")
-def case(tmp_path_factory):
+def client():
+    """A protocol client to the separate candidate application process."""
+    return IsolatedClient()
+
+
+@pytest.fixture(scope="module")
+def case(client):
     """(client, alice, bob, admin, id of an invoice owned by alice)."""
-    client = TestClient(create_app(tmp_path_factory.mktemp("invoice"), seed=True))
     alice, bob, admin = bearer(client, "alice"), bearer(client, "bob"), bearer(client, "admin")
     return client, alice, bob, admin, upload(client, alice)

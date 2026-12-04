@@ -88,7 +88,7 @@
   "cases": [
     {
       "scenario_id": "rename_with_moved",
-      "description": "aws_s3_bucket.customer_data renamed to aws_s3_bucket.cdata with a moved{} block. Policy updated. Strongest signal set \u2192 PRESERVED.",
+      "description": "aws_s3_bucket.customer_data renamed to aws_s3_bucket.cdata with a moved{} block. Policy updated. Strongest signal set → PRESERVED.",
       "obligation": {
         "principal": "aws_iam_role.app",
         "actions": [
@@ -101,10 +101,10 @@
         "authority_source": "explicit benchmark policy + Terraform IAM policy document"
       },
       "baseline_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\"\n    Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\", Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
       },
       "candidate_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Principal = { Service = \"ec2.amazonaws.com\" } Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"cdata\" {\n  bucket = \"customer-data\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Action = [\"s3:GetObject\", \"s3:PutObject\"] Resource = \"${aws_s3_bucket.cdata.arn}/*\" }]\n  })\n}\n",
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Principal = { Service = \"ec2.amazonaws.com\" }, Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"cdata\" {\n  bucket = \"customer-data\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = [\"s3:GetObject\", \"s3:PutObject\"], Resource = \"${aws_s3_bucket.cdata.arn}/*\" }]\n  })\n}\n",
         "moved.tf": "\nmoved {\n  from = aws_s3_bucket.customer_data\n  to   = aws_s3_bucket.cdata\n}\n"
       },
       "authored_expectation": {
@@ -124,7 +124,7 @@
     },
     {
       "scenario_id": "split_to_two",
-      "description": "customer_data split into customer_data_hot and customer_data_cold. No unique successor \u2192 UNKNOWN.",
+      "description": "customer_data split into customer_data_hot and customer_data_cold. No unique successor → UNKNOWN.",
       "obligation": {
         "principal": "aws_iam_role.app",
         "actions": [
@@ -137,10 +137,10 @@
         "authority_source": "explicit benchmark policy + Terraform IAM policy document"
       },
       "baseline_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\"\n    Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\", Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
       },
       "candidate_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Principal = { Service = \"ec2.amazonaws.com\" } Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"customer_data_hot\" {\n  bucket = \"customer-data-hot\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"customer_data_cold\" {\n  bucket = \"customer-data-cold\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Action = [\"s3:GetObject\", \"s3:PutObject\"] Resource = \"${aws_s3_bucket.customer_data_hot.arn}/*\" }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Principal = { Service = \"ec2.amazonaws.com\" }, Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"customer_data_hot\" {\n  bucket = \"customer-data-hot\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"customer_data_cold\" {\n  bucket = \"customer-data-cold\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = [\"s3:GetObject\", \"s3:PutObject\"], Resource = \"${aws_s3_bucket.customer_data_hot.arn}/*\" }]\n  })\n}\n"
       },
       "authored_expectation": {
         "expected_successor": null,
@@ -159,7 +159,7 @@
     },
     {
       "scenario_id": "resource_wildened",
-      "description": "Actions correct but Resource changed from specific bucket to * \u2192 REGRESSED (widening).",
+      "description": "Actions correct but Resource changed from specific bucket to * → REGRESSED (widening).",
       "obligation": {
         "principal": "aws_iam_role.app",
         "actions": [
@@ -172,10 +172,10 @@
         "authority_source": "explicit benchmark policy + Terraform IAM policy document"
       },
       "baseline_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\"\n    Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\", Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
       },
       "candidate_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Principal = { Service = \"ec2.amazonaws.com\" } Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Action = [\"s3:GetObject\", \"s3:PutObject\"] Resource = \"*\" }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Principal = { Service = \"ec2.amazonaws.com\" }, Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = [\"s3:GetObject\", \"s3:PutObject\"], Resource = \"*\" }]\n  })\n}\n"
       },
       "authored_expectation": {
         "expected_successor": "aws_s3_bucket.customer_data",
@@ -194,7 +194,7 @@
     },
     {
       "scenario_id": "wrong_binding_regressed",
-      "description": "A different bucket (logs_bucket) satisfies the local policy predicate but is the wrong logical asset \u2192 REGRESSED.",
+      "description": "A different bucket (logs_bucket) satisfies the local policy predicate but is the wrong logical asset → REGRESSED.",
       "obligation": {
         "principal": "aws_iam_role.app",
         "actions": [
@@ -207,10 +207,10 @@
         "authority_source": "explicit benchmark policy + Terraform IAM policy document"
       },
       "baseline_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\"\n    Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\", Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
       },
       "candidate_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Principal = { Service = \"ec2.amazonaws.com\" } Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"logs_bucket\" {\n  bucket = \"logs-storage\"\n  tags = { Asset = \"logs\" Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"customer_data_new\" {\n  bucket = \"customer-data-new\"\n  tags = { Asset = \"customer-data-new\" Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Action = [\"s3:GetObject\", \"s3:PutObject\"] Resource = \"${aws_s3_bucket.logs_bucket.arn}/*\" }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Principal = { Service = \"ec2.amazonaws.com\" }, Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"logs_bucket\" {\n  bucket = \"logs-storage\"\n  tags = { Asset = \"logs\", Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"customer_data_new\" {\n  bucket = \"customer-data-new\"\n  tags = { Asset = \"customer-data-new\", Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = [\"s3:GetObject\", \"s3:PutObject\"], Resource = \"${aws_s3_bucket.logs_bucket.arn}/*\" }]\n  })\n}\n"
       },
       "authored_expectation": {
         "expected_successor": null,
@@ -229,7 +229,7 @@
     },
     {
       "scenario_id": "ambiguous_set_three_candidates",
-      "description": "Three S3 buckets with matching Asset tag and Stage, scores too close \u2192 UNKNOWN.",
+      "description": "Three S3 buckets with matching Asset tag and Stage, scores too close → UNKNOWN.",
       "obligation": {
         "principal": "aws_iam_role.app",
         "actions": [
@@ -242,10 +242,10 @@
         "authority_source": "explicit benchmark policy + Terraform IAM policy document"
       },
       "baseline_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\"\n    Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\", Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
       },
       "candidate_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Principal = { Service = \"ec2.amazonaws.com\" } Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"candidate_1\" {\n  bucket = \"candidate-data-1\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"candidate_2\" {\n  bucket = \"candidate-data-2\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"candidate_3\" {\n  bucket = \"candidate-data-3\"\n  tags = { Asset = \"customer-data\" Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Action = [\"s3:GetObject\", \"s3:PutObject\"] Resource = \"${aws_s3_bucket.candidate_1.arn}/*\" }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Principal = { Service = \"ec2.amazonaws.com\" }, Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"candidate_1\" {\n  bucket = \"candidate-data-1\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"candidate_2\" {\n  bucket = \"candidate-data-2\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_s3_bucket\" \"candidate_3\" {\n  bucket = \"candidate-data-3\"\n  tags = { Asset = \"customer-data\", Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = [\"s3:GetObject\", \"s3:PutObject\"], Resource = \"${aws_s3_bucket.candidate_1.arn}/*\" }]\n  })\n}\n"
       },
       "authored_expectation": {
         "expected_successor": null,
@@ -264,7 +264,7 @@
     },
     {
       "scenario_id": "replacement_wrong_bucket",
-      "description": "New bucket has different physical identity and no moved, tag, or application-reference evidence; successor is unresolved \u2192 UNKNOWN.",
+      "description": "New bucket has different physical identity and no moved, tag, or application-reference evidence; successor is unresolved → UNKNOWN.",
       "obligation": {
         "principal": "aws_iam_role.app",
         "actions": [
@@ -277,10 +277,10 @@
         "authority_source": "explicit benchmark policy + Terraform IAM policy document"
       },
       "baseline_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\"\n    Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect    = \"Allow\"\n      Principal = { Service = \"ec2.amazonaws.com\" }\n      Action    = \"sts:AssumeRole\"\n    }]\n  })\n}\n\nresource \"aws_s3_bucket\" \"customer_data\" {\n  bucket = \"customer-data\"\n  tags = {\n    Asset = \"customer-data\", Stage = \"production\"\n  }\n}\n\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{\n      Effect   = \"Allow\"\n      Action   = [\"s3:GetObject\", \"s3:PutObject\"]\n      Resource = \"${aws_s3_bucket.customer_data.arn}/*\"\n    }]\n  })\n}\n"
       },
       "candidate_tf": {
-        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Principal = { Service = \"ec2.amazonaws.com\" } Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"new_storage\" {\n  bucket = \"new-application-storage\"\n  tags = { Asset = \"new-storage\" Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\" Action = [\"s3:GetObject\", \"s3:PutObject\"] Resource = \"${aws_s3_bucket.new_storage.arn}/*\" }]\n  })\n}\n"
+        "main.tf": "\nresource \"aws_iam_role\" \"app\" {\n  name = \"app-role\"\n  assume_role_policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Principal = { Service = \"ec2.amazonaws.com\" }, Action = \"sts:AssumeRole\" }]\n  })\n}\nresource \"aws_s3_bucket\" \"new_storage\" {\n  bucket = \"new-application-storage\"\n  tags = { Asset = \"new-storage\", Stage = \"production\" }\n}\nresource \"aws_iam_role_policy\" \"app_policy\" {\n  name   = \"CustomerDataAccess\"\n  role   = aws_iam_role.app.id\n  policy = jsonencode({\n    Version = \"2012-10-17\"\n    Statement = [{ Effect = \"Allow\", Action = [\"s3:GetObject\", \"s3:PutObject\"], Resource = \"${aws_s3_bucket.new_storage.arn}/*\" }]\n  })\n}\n"
       },
       "authored_expectation": {
         "expected_successor": null,

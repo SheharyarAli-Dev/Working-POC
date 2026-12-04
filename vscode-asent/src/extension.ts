@@ -15,6 +15,7 @@ import { readDoctor, doctorLines, notFoundLines, dockerMissing, DoctorError } fr
 import { locate } from "./diagnostics";
 import { ReportPanel } from "./panel";
 import { notificationText, gateNotification, errorNotification } from "./notify";
+import { loadPersistedDashboard, PersistedDashboard } from "./backend";
 
 const LOCAL_DASHBOARD = /^http:\/\/127\.0\.0\.1:\d{1,5}\/$/;
 const GATE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -37,6 +38,11 @@ let cavrProblems: vscode.DiagnosticCollection; // the check on save; the gate re
 let checking: vscode.StatusBarItem;
 let panel: ReportPanel;
 let last: { folder: string; report: GateReport } | null = null;
+let persisted: PersistedDashboard | null = null;
+let persistedRunId: string | null = null;
+let followLatest = true;
+let backendPoll: NodeJS.Timeout | undefined;
+let backendRefreshRunning = false;
 let gateRunning = false;
 let dashboard: { process: Dashboard; url: string } | null = null;
 let dashboardStarting = false;
@@ -61,6 +67,8 @@ export function activate(context: vscode.ExtensionContext): AsentApi {
     vscode.commands.registerCommand("asent.init", () => guarded(initProject)),
     vscode.commands.registerCommand("asent.gate", () => guarded(runGate)),
     vscode.commands.registerCommand("asent.showReport", () => guarded(showReport)),
+    vscode.commands.registerCommand("asent.refreshDashboard", () => guarded(refreshDashboard)),
+    vscode.commands.registerCommand("asent.selectRun", () => guarded(selectPersistedRun)),
     vscode.commands.registerCommand("asent.doctor", () => guarded(doctor)),
     vscode.commands.registerCommand("asent.dashboard", () => guarded(openDashboard)),
     vscode.commands.registerCommand("asent.stopDashboard", () => guarded(stopDashboardCommand)));
@@ -78,6 +86,7 @@ export function activate(context: vscode.ExtensionContext): AsentApi {
     watcher.onDidDelete(() => { if (last?.folder === folder.uri.fsPath) clearReport(); });
     context.subscriptions.push(watcher);
     if (fs.existsSync(reportFile(folder.uri.fsPath))) void loadReport(folder.uri.fsPath, false);
+    startBackendPolling(folder.uri.fsPath);
   }
 
   return {
@@ -87,6 +96,8 @@ export function activate(context: vscode.ExtensionContext): AsentApi {
 }
 
 export function deactivate(): void {
+  if (backendPoll) clearInterval(backendPoll);
+  backendPoll = undefined;
   stopDashboard();
 }
 
@@ -275,8 +286,10 @@ function setStatus(report: GateReport | null, running = false): void {
   if (report.decision === "REVIEW") status.backgroundColor = new vscode.ThemeColor("statusBarItem.warningBackground");
 }
 
-function useReport(folder: string, report: GateReport): void {
+async function useReport(folder: string, report: GateReport): Promise<void> {
   last = { folder, report };
+  persistedRunId = report.runId;
+  followLatest = true;
   setStatus(report);
   problems.clear();
   const byFile = new Map<string, vscode.Diagnostic[]>();
@@ -289,6 +302,7 @@ function useReport(folder: string, report: GateReport): void {
   }
   for (const [file, list] of byFile) problems.set(vscode.Uri.file(file), list);
   panel.refresh(report);
+  await syncPersistedDashboard(folder);
 }
 
 function clearReport(): void {
@@ -318,7 +332,7 @@ async function loadReport(folder: string, loud: boolean): Promise<string | null>
     return error;
   }
   try {
-    useReport(folder, fromJson(result.json));
+    await useReport(folder, fromJson(result.json));
     return null;
   } catch (e) {
     if (!(e instanceof ReportError)) throw e;
@@ -331,12 +345,84 @@ async function loadReport(folder: string, loud: boolean): Promise<string | null>
 async function showReport(): Promise<void> {
   const folder = needFolder();
   if (!folder) return;
+  followLatest = true;
   const error = await loadReport(folder.uri.fsPath, true);
   if (error) {
     panel.show(null, `${error}\n`);
+    void syncPersistedDashboard(folder.uri.fsPath);
     return;
   }
   panel.show(last!.report);
+  void syncPersistedDashboard(folder.uri.fsPath);
+}
+
+function apiUrl(folder: string): string {
+  return vscode.workspace.getConfiguration("asent", vscode.Uri.file(folder))
+    .get<string>("apiBaseUrl", "http://127.0.0.1:8000").trim();
+}
+
+function startBackendPolling(folder: string): void {
+  if (backendPoll) clearInterval(backendPoll);
+  void syncPersistedDashboard(folder);
+  backendPoll = setInterval(() => { void syncPersistedDashboard(folder); }, 3000);
+}
+
+async function syncPersistedDashboard(folder: string, requestedId?: string | null): Promise<PersistedDashboard | null> {
+  if (backendRefreshRunning) return persisted;
+  backendRefreshRunning = true;
+  try {
+    const id = requestedId === undefined ? (followLatest ? last?.report.runId ?? null : persistedRunId) : requestedId;
+    let next = await loadPersistedDashboard(apiUrl(folder), folder, id);
+    // While another exact-repository run is active, show its persisted progress. No trigger is inferred.
+    const newest = next.runs[0];
+    const newestId = typeof newest?.run_id === "string" ? newest.run_id : null;
+    const lifecycle = String(newest?.lifecycle ?? "").toUpperCase();
+    if (followLatest && newestId && newestId !== id && ["CREATED", "QUEUED", "ANALYZING", "REPAIRING", "RUNNING"].includes(lifecycle)) {
+      next = await loadPersistedDashboard(apiUrl(folder), folder, newestId);
+    }
+    persisted = next;
+    if (next.run && typeof next.run.run_id === "string" && followLatest) persistedRunId = next.run.run_id;
+    panel.setBackend(last?.folder === folder ? last.report : null, next);
+    return next;
+  } finally {
+    backendRefreshRunning = false;
+  }
+}
+
+async function refreshDashboard(): Promise<void> {
+  const folder = needFolder();
+  if (!folder) return;
+  followLatest = true;
+  const cwd = folder.uri.fsPath;
+  if (fs.existsSync(reportFile(cwd))) await loadReport(cwd, false);
+  persistedRunId = last?.folder === cwd ? last.report.runId : null;
+  const data = await syncPersistedDashboard(cwd, persistedRunId);
+  if (last?.folder === cwd) panel.show(last.report);
+  else panel.show(null, data?.error ?? "No CLI report is available; showing persisted backend run data where available.");
+}
+
+async function selectPersistedRun(): Promise<void> {
+  const folder = needFolder();
+  if (!folder) return;
+  const cwd = folder.uri.fsPath;
+  const latest = await loadPersistedDashboard(apiUrl(cwd), cwd, null);
+  if (!latest.runs.length) {
+    panel.setBackend(last?.folder === cwd ? last.report : null, latest);
+    panel.show(last?.folder === cwd ? last.report : null, latest.error ?? "No persisted runs are available for this repository.");
+    return;
+  }
+  const choices = latest.runs.map((run) => ({
+    label: `${String(run.final_decision ?? "IN PROGRESS")} · ${String(run.run_id ?? "unknown run")}`,
+    description: `${String(run.created_at ?? "time unavailable")} · ${String(run.lifecycle ?? "state unavailable")}`,
+    detail: String(run.title ?? run.scenario ?? "Persisted ASENT run"),
+    runId: String(run.run_id ?? ""),
+  })).filter((item) => item.runId);
+  const chosen = await vscode.window.showQuickPick(choices, { placeHolder: "Select a persisted ASENT run for this repository" });
+  if (!chosen) return;
+  followLatest = false;
+  persistedRunId = chosen.runId;
+  const data = await syncPersistedDashboard(cwd, chosen.runId);
+  panel.show(last?.folder === cwd ? last.report : null, data?.error ?? undefined);
 }
 
 async function runGate(): Promise<void> {
@@ -367,7 +453,7 @@ async function runGate(): Promise<void> {
   } finally {
     gateRunning = false;
   }
-  useReport(cwd, report);
+  await useReport(cwd, report);
   panel.show(report);
   const notify = report.decision === "ACCEPT" ? vscode.window.showInformationMessage
     : report.decision === "REVIEW" ? vscode.window.showWarningMessage : vscode.window.showErrorMessage;

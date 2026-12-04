@@ -179,6 +179,37 @@ resource "aws_s3_bucket_policy" "public" {
     assert run.final_decision=='REVIEW'
     assert 'SABLE: UNKNOWN' in run.reasons
 
+
+@pytest.mark.parametrize('filename,document', [
+    ('added-policy.tf.json', {"resource": {"aws_iam_role_policy": {"extra": {
+        "role": "aws_iam_role.app.id",
+        "policy": '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}'
+    }}}}),
+    ('added-resource.tf.json', {"resource": {"aws_s3_bucket": {"extra": {"bucket": "new-sensitive-bucket"}}}}),
+    ('override.tf.json', {"resource": {"aws_s3_bucket": {"invoice_data": {"bucket": "overridden-bucket"}}}}),
+])
+def test_shared_gate_reviews_unmodeled_terraform_json(tmp_path, filename, document):
+    """JSON resources, IAM policies, and Terraform override files cannot be silently omitted."""
+    svc=Service(tmp_path/'runtime')
+    run=svc.create('sable_preserved')
+    candidate=Path(run.candidate_workspace)
+    for relative in files(candidate):
+        if relative!='policy.json' and not relative.startswith('infra/'):
+            (candidate/relative).unlink()
+    target=candidate/'infra'/filename
+    target.write_text(json.dumps(document))
+    context=ContextService(run.candidate_workspace,run.baseline_workspace,svc.threats.snapshot())
+    assert 'SABLE' in context.surfaces()
+    svc.analyze(run.run_id)
+    run=svc.store.run(run.run_id)
+    evidence=current(svc,run,'SABLE')
+    assert evidence['status']=='UNKNOWN'
+    assert evidence['candidate_snapshot']==run.candidate_snapshot
+    assert evidence['integrity_valid']
+    assert run.final_decision=='REVIEW',run.reasons
+    assert any(filename in error and 'JSON/override semantics are unsupported' in error
+               for error in evidence['details']['parse_errors'])
+
 def test_sable_partial_action_wildcard_is_blocked_by_shared_final_gate(tmp_path):
     svc=Service(tmp_path/'runtime')
     run=svc.create('sable_preserved')
@@ -423,3 +454,36 @@ def test_sable_standalone_pipeline_rejects_bucket_arn_for_object_actions(monkeyp
     assert decision['asent_mapping']=='BLOCK'
     projection=next(event[6] for event in events if event[4]=='projection.complete')
     assert projection['candidate_auth']['unexpected_resources']==['${aws_s3_bucket.cdata.arn}']
+
+
+def test_sable_standalone_pipeline_reviews_terraform_json_override(monkeypatch):
+    from backend.sable import api
+
+    scenario=dict(api.SCENARIOS['rename_with_moved'])
+    scenario['candidate_tf']={**scenario['candidate_tf'], 'override.tf.json': json.dumps({
+        'resource': {'aws_s3_bucket': {'cdata': {'bucket': 'changed-by-override'}}}
+    })}
+    events=[]
+    class StorageProbe:
+        completed=None
+        def complete_run(self,*args):self.completed=args
+
+    storage=StorageProbe()
+    monkeypatch.setattr(api,'storage',storage)
+    monkeypatch.setattr(api,'availability',lambda:{
+        'terraform':{'available':False},'checkov':{'available':False},'trivy':{'available':False}
+    })
+    monkeypatch.setattr(api,'publish_event',lambda *args:events.append(args))
+    run_id='test_standalone_terraform_json_override_unknown'
+    asyncio.run(api.execute_sable_pipeline(run_id,scenario,api.OBLIGATION))
+
+    evidence=storage.completed[3]
+    assert evidence['verdict']=='UNKNOWN'
+    assert evidence['asent_mapping']=='REVIEW'
+    assert 'override.tf.json' in evidence['reason']
+    assert any('Terraform JSON/override semantics are unsupported' in item
+               for item in evidence['unsupported_constructs'])
+    normalization=next(event[6] for event in events if event[4]=='normalize.complete')
+    assert events[[event[4] for event in events].index('normalize.complete')][5]=='UNKNOWN'
+    assert 'Normalization is incomplete' in normalization['message']
+    assert not any(event[4]=='projection.complete' for event in events)

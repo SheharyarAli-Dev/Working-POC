@@ -27,15 +27,16 @@ from backend.threat_repo.repository import ThreatRepository
 from backend.threat_repo.provenance import explanation
 
 class Service:
-    def __init__(self,root=DATA):
+    def __init__(self,root=DATA,recover_interrupted=True):
         # Set up persistence, isolated workspaces, event handling, and the shared threat repository.
         self.root=Path(root).resolve();self.store=Store(self.root);self.workspaces=WorkspaceManager(self.root/'workspaces')
         self.locks={};self.guard=threading.Lock();self.watchers={};self.stop=threading.Event()
         self.knowledge_guard=threading.RLock();self.threats=ThreatRepository(self.root/'threat-repository.sqlite3')
         # A restarted process must never show an interrupted RUNNING run as completed.
-        for body in self.store.runs(limit=None):
-            if body['lifecycle'] in ('ANALYZING','REPAIRING'):
-                r=RunContext(**body);r.lifecycle='INTERRUPTED';r.final_decision='REVIEW';r.reasons=['Backend restarted; rerun required'];self.store.save_run(r)
+        if recover_interrupted:
+            for body in self.store.runs(limit=None):
+                if body['lifecycle'] in ('ANALYZING','REPAIRING'):
+                    r=RunContext(**body);r.lifecycle='INTERRUPTED';r.final_decision='REVIEW';r.reasons=['Backend restarted; rerun required'];self.store.save_run(r)
     def create(self,scenario='safe',source=None,srs=None,plan=None,policy=None,mode='manual',agent_metadata=None):
         # Create a run from either the controlled demo case or a copied source repository.
         item=next((s for s in catalog() if s['id']==scenario),None)

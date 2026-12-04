@@ -1,12 +1,13 @@
 from pathlib import Path
 import pytest
-from fastapi.testclient import TestClient
-from app.main import create_app
+from asent_satra_client import IsolatedClient
 
 @pytest.fixture(scope="module")
-def case(tmp_path_factory):
-    tmp_path=tmp_path_factory.mktemp("invoice")
-    client=TestClient(create_app(tmp_path,seed=True))
+def client():
+    return IsolatedClient()
+
+@pytest.fixture(scope="module")
+def case(client):
     def login(name):
         r=client.post('/auth/login',json={'username':name,'password':'demo-password'})
         assert r.status_code==200

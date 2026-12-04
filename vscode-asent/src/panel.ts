@@ -4,10 +4,12 @@ import * as vscode from "vscode";
 import * as crypto from "crypto";
 import { renderPanel } from "./html";
 import { GateReport } from "./report";
+import { PersistedDashboard } from "./backend";
 
 export class ReportPanel {
   private panel: vscode.WebviewPanel | undefined;
   private html: string | undefined;
+  private backend: PersistedDashboard | undefined;
 
   show(report: GateReport | null, message?: string): void {
     if (!this.panel) {
@@ -17,17 +19,25 @@ export class ReportPanel {
         enableForms: false,
         localResourceRoots: [],
       });
-      this.panel.onDidDispose(() => { this.panel = undefined; this.html = undefined; });
+      this.panel.onDidDispose(() => { this.panel = undefined; this.html = undefined; this.backend = undefined; });
     } else {
       this.panel.reveal(undefined, true);
     }
-    this.render(report, message);
+    this.render(report, message, this.backend);
   }
 
   /** Re-render if the panel is open (a new report arrived); never opens it. */
   refresh(report: GateReport | null, message?: string): void {
-    if (this.panel) this.render(report, message);
+    if (this.panel) this.render(report, message, this.backend);
   }
+
+  /** Attach persisted API data to the existing report view; this never opens a hidden panel. */
+  setBackend(report: GateReport | null, backend: PersistedDashboard): void {
+    this.backend = backend;
+    if (this.panel) this.render(report, undefined, backend);
+  }
+
+  get isVisible(): boolean { return this.panel?.visible === true; }
 
   get visibleHtml(): string | undefined {
     return this.html;
@@ -37,9 +47,9 @@ export class ReportPanel {
     this.panel?.dispose();
   }
 
-  private render(report: GateReport | null, message?: string): void {
+  private render(report: GateReport | null, message?: string, backend?: PersistedDashboard): void {
     const nonce = crypto.randomBytes(16).toString("base64");
-    this.html = renderPanel(report, { nonce, message });
+    this.html = renderPanel(report, { nonce, message }, backend);
     this.panel!.webview.html = this.html;
   }
 }

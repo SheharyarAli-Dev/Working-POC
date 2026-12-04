@@ -17,6 +17,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT,kind TEXT,body TEXT,previous_hash TEXT,hash TEXT);
             CREATE TABLE IF NOT EXISTS cache(key TEXT PRIMARY KEY,body TEXT);
             CREATE TABLE IF NOT EXISTS experiments(id TEXT PRIMARY KEY,body TEXT);
+            CREATE TABLE IF NOT EXISTS satra_records(run_id TEXT NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL,content_hash TEXT NOT NULL,PRIMARY KEY(run_id,kind));
+            CREATE TABLE IF NOT EXISTS satra_events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS satra_audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL);
             ''')
     def connect(self): return sqlite3.connect(self.path,timeout=30)
     def save_run(self,run):
@@ -74,3 +77,26 @@ class Store:
     def experiments(self):
         with self.connect() as c:rows=c.execute('SELECT body FROM experiments ORDER BY rowid DESC').fetchall()
         return [json.loads(x[0]) for x in rows]
+    def put_satra_event(self,run_id,payload):
+        with self.lock,self.connect() as c:c.execute('INSERT INTO satra_events(run_id,body) VALUES(?,?)',(run_id,json.dumps(payload)))
+    def satra_events(self,run_id):
+        with self.connect() as c:rows=c.execute('SELECT body FROM satra_events WHERE run_id=? ORDER BY id',(run_id,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+    def put_satra_record(self,run_id,kind,record):
+        h=digest(record)
+        with self.lock,self.connect() as c:c.execute('INSERT OR REPLACE INTO satra_records(run_id,kind,body,content_hash) VALUES(?,?,?,?)',(run_id,kind,json.dumps(record),h))
+    def satra_record(self,run_id,kind):
+        with self.connect() as c:row=c.execute('SELECT body,content_hash FROM satra_records WHERE run_id=? AND kind=?',(run_id,kind)).fetchone()
+        if not row:return None
+        record=json.loads(row[0])
+        if digest(record)!=row[1]:raise ValueError(f'SATRA {kind} integrity check failed for {run_id}')
+        if isinstance(record,dict) and 'run_id' in record and record['run_id']!=run_id:raise ValueError(f'SATRA {kind} run_id mismatch for {run_id}')
+        return record
+    def latest_satra_run_id(self):
+        with self.connect() as c:row=c.execute("SELECT run_id FROM satra_records WHERE kind='evidence' ORDER BY rowid DESC LIMIT 1").fetchone()
+        return row[0] if row else None
+    def put_satra_audit_log(self,entry):
+        with self.lock,self.connect() as c:c.execute('INSERT INTO satra_audit_logs(body) VALUES(?)',(json.dumps(entry),))
+    def satra_audit_logs(self):
+        with self.connect() as c:rows=c.execute('SELECT body FROM satra_audit_logs ORDER BY id').fetchall()
+        return [json.loads(r[0]) for r in rows]

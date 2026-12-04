@@ -83,7 +83,7 @@ This project is developed as a joint Final Year Project by:
 - **Key Capabilities**:
   - **AST Differential Localization**: Pinpoints modified functions, routes, and decorators between base and candidate commits.
   - **PR-Aware Regression Test Selection (RTS)**: Maps modified AST regions to security invariant test families (`AUTHZ.IDOR`, `AUTH.REQ`, `INJ.SQL`, `PATH.TRAV`), safely pruning unaffected tests while preventing test leakage.
-  - **Hardened Docker Sandbox**: Executes untrusted test suites in an isolated container environment (`asent-sandbox:local`) with `--network none`, `--read-only` root filesystem, dropped Linux capabilities (`--cap-drop ALL`), `no-new-privileges`, memory ceilings, and isolated `tmpfs` mounts.
+  - **Hardened Docker Sandbox**: Integrated gate tests run in an approved per-project container with `--network none`, `--read-only` root filesystem, dropped Linux capabilities (`--cap-drop ALL`), `no-new-privileges`, the required dedicated SATRA seccomp profile, memory/CPU/PID ceilings, and isolated `tmpfs` mounts. Missing or rejected seccomp protection makes SATRA INCONCLUSIVE.
   - **Restricted Loopback Audit Hook**: Limits internal test harness communications strictly to ephemeral loopback ports, forbidding connections to sensitive host services (Docker daemon, cloud metadata `169.254.169.254`, SSH, database ports).
 
 ### 3.3 SABLE — Structural Architecture & Binding Legality Evaluator

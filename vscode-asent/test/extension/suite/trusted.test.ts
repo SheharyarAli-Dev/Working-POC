@@ -37,7 +37,7 @@ describe("ASENT extension (trusted folder)", () => {
     stub({ gate: "cavr-block.json" });
     await vscode.commands.executeCommand("asent.gate");
     const gate = callsOf("gate").at(-1)!;
-    assert.deepStrictEqual(gate.argv, ["gate", "--json", `--output-dir=${FOLDER}`]);
+    assert.deepStrictEqual(gate.argv, ["gate", "--json", "--head=WORKTREE", `--output-dir=${FOLDER}`]);
     assert.strictEqual(fs.realpathSync(gate.cwd), fs.realpathSync(FOLDER));
     const state = (await api()).state();
     assert.strictEqual(state.decision, "BLOCK");
@@ -135,7 +135,7 @@ describe("ASENT extension (trusted folder)", () => {
     await config.update("baseBranch", "develop", vscode.ConfigurationTarget.Workspace);
     try {
       await vscode.commands.executeCommand("asent.gate");
-      assert.deepStrictEqual(callsOf("gate").at(-1)!.argv, ["gate", "--json", `--output-dir=${FOLDER}`, "--base=develop"]);
+      assert.deepStrictEqual(callsOf("gate").at(-1)!.argv, ["gate", "--json", "--head=WORKTREE", `--output-dir=${FOLDER}`, "--base=develop"]);
       assert.strictEqual((await api()).state().statusText, "$(shield) ASENT: ACCEPT");
     } finally {
       await config.update("baseBranch", undefined, vscode.ConfigurationTarget.Workspace);

@@ -10,13 +10,56 @@ interface Props { runState: SableRunState; explainSimply: boolean; }
 
 export const OverviewTab: React.FC<Props> = ({ runState, explainSimply }) => {
   const { verdict, obligation, successor, correspondenceReason, asent_mapping,
-          branchFired, failureMode, candidateAuth, wording, decisionHash } = runState;
+          branchFired, failureMode, candidateAuth, wording, decisionHash, toolResults } = runState;
+
+  const toolSummary = (key: string) => {
+    const r = toolResults?.[key];
+    if (!r) return 'Not run';
+    if (r.available === false) return `Unavailable (${r.reason || 'built-in approximation'})`;
+    return r.real_tool === true ? `Real tool · exit ${r.exit_code}` : 'Built-in approximation';
+  };
 
   if (!verdict) {
     return (
-      <div className="sable-tab-empty">
-        <Shield size={32} strokeWidth={1.2} />
-        <p>Run a scenario to see the overview.</p>
+      <div className="sable-tab-content">
+        {/* Run identity & tool verification — honest empty state before any run */}
+        <div className="sable-overview-grid">
+          <div className="sable-overview-card">
+            <div className="sable-card-label">RUN IDENTITY</div>
+            <div className="sable-kv-list">
+              <div className="sable-kv"><span>Run ID</span><code className="sable-run-id">{runState.runId ?? 'Not recorded'}</code></div>
+              <div className="sable-kv"><span>Scenario</span><code>{runState.scenarioId ?? 'Not recorded'}</code></div>
+              <div className="sable-kv"><span>Baseline SHA</span><code>{runState.baselineSha ? runState.baselineSha.slice(0, 16) + '…' : 'Not recorded'}</code></div>
+              <div className="sable-kv"><span>Candidate SHA</span><code>{runState.candidateSha ? runState.candidateSha.slice(0, 16) + '…' : 'Not recorded'}</code></div>
+              <div className="sable-kv"><span>Verdict</span><span style={{ color: '#d97706', fontWeight: 700 }}>Pending</span></div>
+              <div className="sable-kv"><span>ASENT mapping</span><span>Not recorded</span></div>
+            </div>
+          </div>
+          <div className="sable-overview-card">
+            <div className="sable-card-label">RESOURCE COUNTS</div>
+            <div className="sable-kv-list">
+              <div className="sable-kv"><span>Baseline resources</span><span>Not available</span></div>
+              <div className="sable-kv"><span>Candidate resources</span><span>Not available</span></div>
+              <div className="sable-kv"><span>Hypotheses</span><span>0</span></div>
+              <div className="sable-kv"><span>Conflicts</span><span>0</span></div>
+              <div className="sable-kv"><span>Policy findings</span><span>0</span></div>
+              <div className="sable-kv"><span>Uncertainty</span><span>0</span></div>
+            </div>
+          </div>
+          <div className="sable-overview-card">
+            <div className="sable-card-label">VERIFICATION TOOLS</div>
+            <div className="sable-kv-list">
+              <div className="sable-kv"><span>Terraform validate</span><span style={{ color: '#d97706' }}>{toolSummary('terraform_validate')}</span></div>
+              <div className="sable-kv"><span>Checkov</span><span style={{ color: '#d97706' }}>{toolSummary('checkov')}</span></div>
+              <div className="sable-kv"><span>Terraform version</span><span style={{ color: '#6b7280', fontSize: '11px' }}>Not exposed by API — see Environment dialog</span></div>
+            </div>
+            <p className="sable-tool-note">Local, offline only. No deployed AWS validation. Unavailable tools are labeled built-in approximation.</p>
+          </div>
+        </div>
+        <div className="sable-tab-empty">
+          <Shield size={32} strokeWidth={1.2} />
+          <p>Run a scenario to see the overview.</p>
+        </div>
       </div>
     );
   }
@@ -42,8 +85,41 @@ export const OverviewTab: React.FC<Props> = ({ runState, explainSimply }) => {
         )}
       </div>
 
-      {/* Obligation */}
+      {/* Run identity & tool verification */}
       <div className="sable-overview-grid">
+        <div className="sable-overview-card">
+          <div className="sable-card-label">RUN IDENTITY</div>
+          <div className="sable-kv-list">
+            <div className="sable-kv"><span>Run ID</span><code className="sable-run-id">{runState.runId ?? '–'}</code></div>
+            <div className="sable-kv"><span>Scenario</span><code>{runState.scenarioId ?? '–'}</code></div>
+            <div className="sable-kv"><span>Baseline SHA</span><code>{runState.baselineSha ? runState.baselineSha.slice(0, 16) + '…' : '–'}</code></div>
+            <div className="sable-kv"><span>Candidate SHA</span><code>{runState.candidateSha ? runState.candidateSha.slice(0, 16) + '…' : '–'}</code></div>
+            <div className="sable-kv"><span>Verdict</span><span style={{ color: vColor, fontWeight: 700 }}>{verdict ?? 'Pending'}</span></div>
+            <div className="sable-kv"><span>ASENT mapping</span><span style={{ color: vColor }}>{asent_mapping ?? '–'}</span></div>
+          </div>
+        </div>
+        <div className="sable-overview-card">
+          <div className="sable-card-label">RESOURCE COUNTS</div>
+          <div className="sable-kv-list">
+            <div className="sable-kv"><span>Baseline resources</span><span>{runState.baselineResources?.length ?? 0}</span></div>
+            <div className="sable-kv"><span>Candidate resources</span><span>{runState.candidateResources?.length ?? 0}</span></div>
+            <div className="sable-kv"><span>Hypotheses</span><span>{runState.hypotheses?.length ?? 0}</span></div>
+            <div className="sable-kv"><span>Conflicts</span><span style={{ color: runState.conflicts?.length > 0 ? '#dc2626' : 'inherit' }}>{runState.conflicts?.length ?? 0}</span></div>
+            <div className="sable-kv"><span>Policy findings</span><span>{runState.meters?.policy_findings ?? 0}</span></div>
+            <div className="sable-kv"><span>Uncertainty</span><span style={{ color: runState.uncertainty > 0 ? '#d97706' : 'inherit' }}>{(runState.uncertainty ?? 0).toFixed(2)}</span></div>
+          </div>
+        </div>
+        <div className="sable-overview-card">
+          <div className="sable-card-label">VERIFICATION TOOLS</div>
+          <div className="sable-kv-list">
+            <div className="sable-kv"><span>Terraform validate</span><span style={{ color: '#d97706' }}>{toolSummary('terraform_validate')}</span></div>
+            <div className="sable-kv"><span>Checkov</span><span style={{ color: '#d97706' }}>{toolSummary('checkov')}</span></div>
+            <div className="sable-kv"><span>Terraform version</span><span style={{ color: '#6b7280', fontSize: '11px' }}>Not exposed by API — see Environment dialog</span></div>
+          </div>
+          <p className="sable-tool-note">Local, offline only. No deployed AWS validation. Unavailable tools are labeled built-in approximation.</p>
+        </div>
+
+        {/* Obligation */}
         <div className="sable-overview-card">
           <div className="sable-card-label">OBLIGATION</div>
           <div className="sable-kv-list">

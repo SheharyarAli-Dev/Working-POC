@@ -5314,3 +5314,14 @@ code, pre {
   .workflow-event-ledger-grid { grid-template-columns: 1fr; }
   .workflow-binding-rail code { margin-left: 0; width: 100%; }
 }
+
+/* ---- SABLE overview additions (minimal) ---- */
+.sable-run-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--ink-primary); }
+.sable-tool-note { font-size: 10px; color: var(--ink-muted); margin-top: 6px; }
+
+/* ---- SATRA run evidence panel (minimal) ---- */
+.satra-run-evidence { margin-top: 10px; }
+.satra-run-evidence-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.satra-run-evidence-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-bottom: 8px; }
+.satra-run-evidence-exec { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--ink-secondary); }
+.satra-run-evidence-exec span { display: flex; gap: 6px; align-items: center; }

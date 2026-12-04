@@ -1,11 +1,17 @@
 # `asent gate`: ASENT on any git repository
 
 ```
-asent gate --repository PATH --base REF --head REF [--output-dir DIR] [--data-dir DIR] [--keep-workdir]
+asent gate --repository PATH --base REF --head REF [--output-dir DIR] [--data-dir DIR] [--runtime-dir DIR] [--keep-workdir]
 ```
 
 Decides one change (base → head) of a git repository, without the ASENT server, and writes
 `asent-report.json` and `asent-summary.md` to `--output-dir` (default: the current directory).
+
+By default, run storage is temporary and removed after the report is written. `--data-dir DIR`
+preserves the legacy `<DIR>/runtime/` layout. `--runtime-dir DIR` writes directly to that exact
+ASENT runtime directory; use the configured `ASENT_DATA` path to share run, event and evidence
+storage with the dashboard API. Its unique export scratch directory is removed after the gate,
+while persisted runs, workspaces and evidence remain. The two options cannot be combined.
 
 | Exit | Decision | Meaning |
 |---|---|---|
@@ -52,8 +58,8 @@ Decides one change (base → head) of a git repository, without the ASENT server
 | Module | Works on any project | Needs project-specific input (in base `.asent/`) | Not supported → fail closed |
 |---|---|---|---|
 | CAVR | pinned pip requirements: requirement gate (allow/deny, pins), real PyPI wheel download and SHA-256 vs registry digest, dependency tree from Requires-Dist, OSV range check, capability contract from the project's own imports and call sites, AST sink scan, 8-field verdict cache | `cavr/policy.json`: approved and denied packages, allowed capability scopes, task description | dependencies in pyproject/Poetry/Pipenv/setup.py/npm, unpinned requirements, no network → UNRESOLVED; deep runtime analysis is M2 |
-| SATRA | trusted tests run on base and head in a `--network none` container, the project's own `tests/`, Bandit on the configured source dirs, a RETURN_TRUE counterfactual the trusted tests must catch, oracle check of the project's security test | **always**: `satra/contract.json` (rule, route, expected status, authority, counterfactual target) and `satra/trusted_tests/`; optionally `project_security_tests` | no Docker/Podman, no contract, mutant not killed, disabled rule, no approved gate image (below) → INCONCLUSIVE |
-| SABLE | HCL parse of the configured Terraform roots and their local modules, inline IAM role policies and S3 object access, successor ranking across renames and `moved` blocks | **always**: `sable/obligations.json` (principal, protected asset, actions, Terraform root) | remote modules, managed policies, other clouds, deployed state, Terraform outside `terraform_dirs` → UNKNOWN |
+| SATRA | trusted tests run on base and head in a per-project container with `--network none`, `--read-only`, dropped capabilities, `no-new-privileges`, the dedicated `docker/satra-seccomp.json` profile, and configured resource limits; the project's own `tests/`, a RETURN_TRUE counterfactual, and optional project oracle | **always**: `satra/contract.json` (rule, route, expected status, authority, counterfactual target) and `satra/trusted_tests/`; optionally `project_security_tests` | no Docker/Podman, missing/invalid required seccomp profile, no contract, mutant not killed, disabled rule, no approved gate image (below) → INCONCLUSIVE |
+| SABLE | HCL parse of the configured Terraform roots and their local modules, inline IAM role policies and S3 object access, successor ranking across renames and `moved` blocks | **always**: `sable/obligations.json` (principal, protected asset, actions, Terraform root) | Terraform JSON (`*.tf.json`, including override files) until modeled; remote modules, managed policies, other clouds, deployed state, Terraform outside `terraform_dirs` → UNKNOWN |
 | Orchestrator / final gate | snapshot binding, evidence reuse and invalidation, ACCEPT/BLOCK/REVIEW | which modules are enabled (with a reason when disabled) | — |
 | Repair | — | built-in demo only | never run by the gate |
 
@@ -75,7 +81,10 @@ SATRA runs the trusted tests of a gate run in an image made for the project, not
    `pip install --require-hashes --no-deps --only-binary :all:`, so no `setup.py` or build script runs. The
    project itself is never installed; its files are only mounted for the test run.
 4. **Network only while building.** The build downloads the wheels from PyPI. The tests then run exactly as
-   before: `--network none`, read-only root, `--cap-drop ALL`, no-new-privileges, CPU/process/tmpfs limits.
+   before: `--network none`, read-only root, `--cap-drop ALL`, no-new-privileges, the required
+   `docker/satra-seccomp.json` profile, and CPU/process/tmpfs limits. If the required profile is missing,
+   unreadable, invalid, or rejected by the container engine, execution is unavailable and SATRA returns
+   INCONCLUSIVE; there is no unconfined retry.
 5. **Content-addressed.** The tag `asent-satra-project:<key>` is a hash of the lockfile digest, the runner
    image ID and the Python version (plus the generated requirements and builder version). Every gate run
    builds it fresh with `--no-cache`; a cached image is reused only on a development machine that sets
@@ -87,6 +96,10 @@ SATRA runs the trusted tests of a gate run in an image made for the project, not
 No lockfile, a requirement or entry CAVR does not permit, no wheel for CPython 3.12 Linux x86_64, a clash with
 the runner, or a failed build → **INCONCLUSIVE** (REVIEW), never a pass. There is no fallback image. A project
 without third-party dependencies commits an empty requirements file and `{"packages": []}` as its lockfile.
+
+**Terraform JSON is currently unsupported.** SABLE detects `*.tf.json`, including Terraform JSON override files,
+and returns UNKNOWN with the affected paths until JSON resource and override precedence semantics are modeled.
+It does not silently omit JSON resources and claim PRESERVED.
 
 **Test-run limits.** The pytest timeout (default 40 s) and container memory (default 512m) can be raised only
 by the base commit's `.asent/satra/sandbox.json`, for example `{"timeout_seconds": 120, "memory": "1g"}`, up to
@@ -110,10 +123,19 @@ tampering suspected", REVIEW). Details: `docs/satra/harness-isolation.md`, `docs
 
 ## Known limitations
 
-- **SATRA cannot defend against code under test that attacks the test process.** The trusted tests import the head's
-  code, so that code runs inside the same pytest process and can still forge a passing result. A SATRA ACCEPT is not
-  evidence against a deliberately adversarial head; see `docs/satra/threat-model.md`.
+- **Legacy SATRA runs are lower assurance.** Non-InvoiceHub projects without a fixed adapter still run candidate code
+  in the pytest process and can forge results; they are labeled LOWER_ASSURANCE and do not claim Fix 4. InvoiceHub
+  separates app and runner processes, but the app can still lie about its behavior through responses. See
+  `docs/satra/threat-model.md`.
 
 - Symlinks, submodules and Git LFS content are not analysed (symlinks/submodules → REVIEW).
 - A bare repository is not supported; `--repository` must be a work tree's top level.
 - Live advisories change: a dependency verified today can be blocked tomorrow (by design).
+
+**SATRA harness assurance:** InvoiceHub gate configurations must declare the fixed, reviewed
+`modules.SATRA.service.kind = "invoicehub_fastapi"` in the frozen base configuration. Its application and trusted
+pytest suite run in separate Docker containers joined only by the bounded per-run UDS protocol. Candidate source
+is read-only in the app container; trusted tests and results are runner-only; the host validates execution role,
+run/snapshot/contract/suite/image identities and expected test IDs. A missing adapter or incomplete evidence is
+REVIEW/INCONCLUSIVE. Other project adapters remain the explicitly lower-assurance legacy path and do not claim
+separate-process harness isolation. See `docs/satra/harness-isolation.md`.

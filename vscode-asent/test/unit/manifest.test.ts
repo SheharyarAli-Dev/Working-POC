@@ -6,23 +6,26 @@ import * as path from "path";
 const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "..", "package.json"), "utf8"));
 
 describe("package.json manifest", () => {
-  it("contributes exactly the six ASENT commands with their titles", () => {
+  it("contributes the ASENT commands with their titles", () => {
     const titles = Object.fromEntries(manifest.contributes.commands.map((c: { command: string; title: string }) => [c.command, c.title]));
     assert.deepStrictEqual(titles, {
       "asent.init": "ASENT: Init project",
       "asent.gate": "ASENT: Run gate on this branch",
       "asent.showReport": "ASENT: Show report",
+      "asent.refreshDashboard": "ASENT: Refresh integrated dashboard",
+      "asent.selectRun": "ASENT: Select persisted run",
       "asent.doctor": "ASENT: Doctor",
       "asent.dashboard": "ASENT: Open web dashboard",
       "asent.stopDashboard": "ASENT: Stop dashboard",
     });
   });
 
-  it("has the two settings with their defaults", () => {
+  it("has the settings with their defaults", () => {
     const props = manifest.contributes.configuration.properties;
-    assert.deepStrictEqual(Object.keys(props).sort(), ["asent.baseBranch", "asent.path"]);
+    assert.deepStrictEqual(Object.keys(props).sort(), ["asent.apiBaseUrl", "asent.baseBranch", "asent.path"]);
     assert.strictEqual(props["asent.path"].default, "asent");
     assert.strictEqual(props["asent.baseBranch"].default, "");
+    assert.strictEqual(props["asent.apiBaseUrl"].default, "http://127.0.0.1:8000");
   });
 
   it("runs on the workspace side (WSL / Remote), where asent is installed", () => {

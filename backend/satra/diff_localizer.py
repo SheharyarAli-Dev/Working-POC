@@ -51,17 +51,24 @@ def localize_change_set(change_set, baseline_dir, candidate_dir):
             continue
 
         line_ranges = astscan.changed_line_ranges(base_text, cand_text) if (base_text and cand_text) else []
+        changed_lines = astscan.changed_line_numbers(line_ranges)
         cand_funcs = dict(astscan.collect_functions(cand_tree)) if cand_tree else {}
         base_funcs = dict(astscan.collect_functions(base_tree)) if base_tree else {}
 
         all_names = sorted(set(cand_funcs.keys()) | set(base_funcs.keys()))
+
+        def own_changed_lines(node):
+            low, high = astscan.span_start(node), node.end_lineno
+            within = sorted(n for n in changed_lines if low <= n <= high)
+            return within or [low]
 
         for fn_name in all_names:
             c_node = cand_funcs.get(fn_name)
             b_node = base_funcs.get(fn_name)
 
             if c_node and b_node:
-                is_changed = astscan.span_touches(c_node, line_ranges) or (astscan.structure_signature(c_node) != astscan.structure_signature(b_node))
+                is_changed = (astscan.own_structure_signature(c_node)
+                              != astscan.own_structure_signature(b_node))
                 if not is_changed:
                     continue
 
@@ -75,18 +82,22 @@ def localize_change_set(change_set, baseline_dir, candidate_dir):
                 gained = c_kinds - b_kinds
 
                 effective_kinds = sorted(b_kinds | c_kinds)
-                families = astscan.families_for(effective_kinds, c_scan["route"] or b_scan["route"])
+                families = astscan.families_for(effective_kinds, c_scan["route"] or b_scan["route"],
+                                                changed_kinds=lost | gained)
                 notes = astscan.derive_notes(lost, gained, b_kinds, c_kinds)
+                route = c_scan["route"] or b_scan["route"]
 
-                if families or notes or c_scan["route"]:
+                if families or notes or route:
                     app_regions.append({
                         "file": path,
                         "old_file": old_path if old_path != path else None,
                         "function": fn_name,
                         "start_line": astscan.span_start(c_node),
                         "end_line": c_node.end_lineno,
+                        "changed_lines": own_changed_lines(c_node),
+                        "is_container": astscan.is_container_scope(c_node),
                         "changed": True,
-                        "route": c_scan["route"] or b_scan["route"],
+                        "route": route,
                         "families": families,
                         "regression_notes": notes,
                         "keyword_score": astscan.keyword_score(c_node)
@@ -102,6 +113,8 @@ def localize_change_set(change_set, baseline_dir, candidate_dir):
                         "function": fn_name,
                         "start_line": astscan.span_start(c_node),
                         "end_line": c_node.end_lineno,
+                        "changed_lines": own_changed_lines(c_node),
+                        "is_container": astscan.is_container_scope(c_node),
                         "changed": True,
                         "route": c_scan["route"],
                         "families": families,
@@ -119,6 +132,8 @@ def localize_change_set(change_set, baseline_dir, candidate_dir):
                         "function": fn_name,
                         "start_line": astscan.span_start(b_node),
                         "end_line": b_node.end_lineno,
+                        "changed_lines": list(range(astscan.span_start(b_node), b_node.end_lineno + 1)),
+                        "is_container": astscan.is_container_scope(b_node),
                         "changed": True,
                         "route": b_scan["route"],
                         "families": families,

@@ -1,9 +1,15 @@
 import pytest
+import shutil
 from pathlib import Path
 from backend.satra import dictionary, contract_runner
 from backend.satra.trust import TRUST_DIR
 from test_satra_gitkit import git_do, make_settings, start_repo
 # seed test
+
+requires_container_runner = pytest.mark.skipif(
+    not (shutil.which("docker") or shutil.which("podman")),
+    reason="SATRA contract tests require a container engine with the mandatory seccomp profile",
+)
 
 
 def test_dictionary_rules_table():
@@ -14,6 +20,7 @@ def test_dictionary_rules_table():
     assert all(r["status"] == "FULL" and r["test_file"] is not None for r in tier1)
 
 
+@requires_container_runner
 def test_contract_runner_sanity_failure_gives_inconclusive(tmp_path, monkeypatch):
     monkeypatch.setenv("SATRA_ALLOW_HOST_EXEC", "1")
     broken_app_dir = tmp_path / "broken"
@@ -25,12 +32,16 @@ def test_contract_runner_sanity_failure_gives_inconclusive(tmp_path, monkeypatch
     res = contract_runner.run_contract_test(broken_app_dir, "trusted_tests/test_authz_idor.py")
     assert res["verdict"] == "INCONCLUSIVE"
     assert "Sanity" in res["reason"] or "runtime errors" in res["reason"]
+    assert res["backend"] == "docker"
+    assert res["seccomp_args"] == ["--security-opt", f"seccomp={contract_runner.pytest_runner.SECCOMP_PROFILE}"]
+    assert "seccomp" in res["isolation"]
 
 
 import sys
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires bash and POSIX execution for satra_seed_threat_repo.sh")
+@requires_container_runner
 def test_tier1_rules_against_seed_repos(tmp_path, monkeypatch):
     monkeypatch.setenv("SATRA_ALLOW_HOST_EXEC", "1")
     import os, subprocess

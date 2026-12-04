@@ -54,15 +54,30 @@ jobs:
               "test_sandbox_readonly_root",
               "test_sandbox_tmpfs_isolated",
               "test_sandbox_execution_timeout",
+              # dedicated SATRA seccomp profile must work in the real Docker runtime
+              "test_real_docker_seccomp_profile_starts_and_runs_python",
+              "test_real_docker_legacy_trusted_run_passes_under_seccomp",
+              "test_seccomp_profile_validation_unreadable_file",
+              "test_seccomp_profile_validation_rejects_invalid_action",
+              "test_run_pytest_fails_closed_on_missing_seccomp_profile",
+              "test_run_pytest_fails_closed_on_invalid_seccomp_profile",
+              "test_run_pytest_fails_closed_when_required_seccomp_has_no_container",
+              "test_run_pytest_generates_seccomp_docker_arguments",
+              # alternate live-pipeline contract runner must also require SATRA seccomp
+              "test_legacy_contract_runner_uses_required_seccomp_profile",
+              "test_legacy_contract_runner_fails_closed_without_container_even_with_host_opt_in",
+              "test_legacy_contract_runner_fails_closed_when_seccomp_profile_is_invalid",
+              "test_live_pipeline_runner_fails_closed_when_seccomp_profile_is_invalid",
+              "test_live_pipeline_runner_does_not_use_host_opt_in_without_container",
+              "test_live_pipeline_runner_uses_real_docker_seccomp_profile",
               # tests/test_satra_project_image_docker.py: runner and per-project gate images
               "test_runner_image_has_only_pytest_and_its_dependencies",
               "test_gate_image_is_built_from_a_real_lock_entry_and_then_reused",
               "test_a_changed_hash_makes_pip_refuse_the_build",
               "test_pip_refuses_a_wheel_that_does_not_fit_even_past_the_tag_check",
               "test_real_gate_run_uses_an_approved_dependency_and_kills_the_mutant",
-              "test_real_gate_run_cannot_import_an_unlocked_dependency",
-              # the real InvoiceHub trusted suite through gate mode (docs/satra/trusted-suite.md)
               "test_real_gate_run_of_the_invoicehub_trusted_suite_passes_on_its_base",
+              "test_real_gate_run_cannot_import_an_unlocked_dependency",
               # trusted-run isolation in a real container (docs/satra/harness-isolation.md, step 5)
               "test_real_container_trusted_run_resists_head_harness_attacks",
           }
