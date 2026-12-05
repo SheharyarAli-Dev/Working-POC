@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.orchestrator.hashing import digest
+from backend.orchestrator.hashing import digest, manifest
 from backend.satra import isolated_runner
 
 
@@ -85,7 +85,7 @@ def _runner_case(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(isolated_runner, "_docker", docker)
     monkeypatch.setattr(isolated_runner, "_inspect_container",
                         lambda _engine, name: ({"State": {"Running": name in state["running"]}}, None))
-    monkeypatch.setattr(isolated_runner, "_verify_effective_config", lambda *_: [])
+    monkeypatch.setattr(isolated_runner, "_verify_effective_config", lambda *_, **__: [])
     result = isolated_runner.run_isolated(
         root, tmp_path / "output", adapter=isolated_runner.APP_ADAPTER, trusted_tests_dir=tests,
         selected="all", image="sha256:" + "a" * 64, timeout=1, run_id="hardening-test",
@@ -358,4 +358,178 @@ def test_genuine_mount_mismatches_are_rejected_with_full_diagnostic():
         {"Type": "bind", "Source": "/tmp/scratch/evil-hosts", "Destination": "/etc/hosts", "RW": True}]
     problems = isolated_runner._verify_effective_config(_mount_info(hostile_etc), expected)
     assert any("effective container mounts differ" in item for item in problems)
+
+
+# Minimal regression fixture from Maryam's Docker Desktop report: the effective bind sources are
+# Docker Desktop WSL staging paths whose 64-character component is an opaque identifier, not a digest.
+MARY_APP_SOURCE = "/tmp/asent-satra-isolated-3l5rgcbd/app"
+MARY_SERVICE_SOURCE = "/tmp/asent-satra-isolated-3l5rgcbd/asent-app"
+MARY_VOLUME = "asent-satra-uds-0e0fb5a79b8446e69eab"
+MARY_STAGED_APP = ("/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/"
+                   "28be38c70c8ffe0df4fdd544851465365c98268f3a31609204660ba2c403e9dd")
+MARY_STAGED_SERVICE = ("/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/"
+                       "c6193b59fa1e9a8a9c16d236bb7b121f13cf16eada7dfbc691674dbdb3fbd90d")
+APP_DIGEST = "a" * 64
+SERVICE_DIGEST = "b" * 64
+
+
+def _mary_intended():
+    return [
+        {"type": "bind", "source": MARY_APP_SOURCE, "target": "/app", "read_only": True},
+        {"type": "bind", "source": MARY_SERVICE_SOURCE, "target": "/asent-app", "read_only": True},
+        {"type": "volume", "source": MARY_VOLUME, "target": "/run/asent", "read_only": False},
+    ]
+
+
+def _mary_effective(*, app_source=MARY_STAGED_APP, service_source=MARY_STAGED_SERVICE,
+                    app_rw=False, service_rw=False, volume=MARY_VOLUME,
+                    app_propagation="rprivate", service_propagation="rprivate"):
+    return [
+        {"Type": "bind", "Source": app_source, "Destination": "/app", "RW": app_rw,
+         "Propagation": app_propagation},
+        {"Type": "bind", "Source": service_source, "Destination": "/asent-app", "RW": service_rw,
+         "Propagation": service_propagation},
+        {"Type": "volume", "Name": volume, "Source": "/var/lib/docker/volumes/" + volume + "/_data",
+         "Destination": "/run/asent", "RW": True, "Propagation": ""},
+    ]
+
+
+def _mary_expected(**overrides):
+    return _mount_expected(mounts=_mary_intended(), **overrides)
+
+
+def _digest_verifier(expected=None, actual=None):
+    expected = expected if expected is not None else {"/app": APP_DIGEST, "/asent-app": SERVICE_DIGEST}
+    actual = actual if actual is not None else dict(expected)
+    calls = []
+
+    def verify(target):
+        calls.append(target)
+        if target not in expected:
+            return False, "no trusted digest"
+        if target not in actual:
+            return False, "unverifiable"
+        return actual[target] == expected[target], "actual=%s expected=%s" % (actual.get(target), expected.get(target))
+
+    return verify, calls
+
+
+def _mary_problems(effective, *, verifier="default", expected=None):
+    if verifier == "default":
+        verifier, _ = _digest_verifier()
+    return isolated_runner._verify_effective_config(
+        _mount_info(effective), expected or _mary_expected(), content_verifier=verifier)
+
+
+def test_docker_desktop_staged_mounts_accepted_when_content_digests_match():
+    verifier, calls = _digest_verifier()
+    assert isolated_runner._verify_effective_config(
+        _mount_info(_mary_effective()), _mary_expected(), content_verifier=verifier) == []
+    # Each mount target is verified with its own expected digest, not reused from /app.
+    assert calls == ["/app", "/asent-app"]
+
+
+def test_docker_desktop_changed_app_content_digest_is_rejected():
+    verifier, _ = _digest_verifier(actual={"/app": "c" * 64, "/asent-app": SERVICE_DIGEST})
+    problems = _mary_problems(_mary_effective(), verifier=verifier)
+    assert any("staged bind mount content at /app" in item for item in problems)
+
+
+def test_docker_desktop_changed_asent_app_content_digest_is_rejected():
+    verifier, _ = _digest_verifier(actual={"/app": APP_DIGEST, "/asent-app": "d" * 64})
+    problems = _mary_problems(_mary_effective(), verifier=verifier)
+    assert any("staged bind mount content at /asent-app" in item for item in problems)
+
+
+def test_docker_desktop_missing_or_extra_mount_is_rejected():
+    missing = [item for item in _mary_effective() if item["Destination"] != "/asent-app"]
+    assert any("missing mount at /asent-app" in item for item in _mary_problems(missing))
+    extra = _mary_effective() + [
+        {"Type": "bind", "Source": "/tmp/evil", "Destination": "/data", "RW": True, "Propagation": "rprivate"}]
+    assert any("unexpected mount at /data" in item for item in _mary_problems(extra))
+
+
+def test_docker_desktop_changed_target_type_or_mode_is_rejected():
+    changed_target = _mary_effective()
+    changed_target[0] = {**changed_target[0], "Destination": "/app2"}
+    problems = _mary_problems(changed_target)
+    assert any("missing mount at /app" in item for item in problems)
+    assert any("unexpected mount at /app2" in item for item in problems)
+
+    changed_type = _mary_effective()
+    changed_type[0] = {"Type": "volume", "Name": "app-volume",
+                       "Source": "/var/lib/docker/volumes/app-volume/_data", "Destination": "/app",
+                       "RW": False, "Propagation": ""}
+    assert any("mount type differs at /app" in item for item in _mary_problems(changed_type))
+
+    writable_app = _mary_effective(app_rw=True)
+    assert any("mount read-only state differs at /app" in item for item in _mary_problems(writable_app))
+
+
+def test_docker_desktop_socket_volume_must_match_exactly():
+    problems = _mary_problems(_mary_effective(volume="some-other-volume"))
+    assert any("volume identity differs at /run/asent" in item for item in problems)
+
+
+@pytest.mark.parametrize("propagation", ["", "rprivate"])
+def test_docker_desktop_default_and_rprivate_propagation_are_equivalent(propagation):
+    assert _mary_problems(_mary_effective(app_propagation=propagation,
+                                          service_propagation=propagation)) == []
+
+
+@pytest.mark.parametrize("propagation", ["rshared", "rslave", "shared", "slave", "private"])
+def test_docker_desktop_unexpected_propagation_is_rejected(propagation):
+    problems = _mary_problems(_mary_effective(app_propagation=propagation))
+    assert any("mount propagation differs at /app" in item for item in problems)
+
+
+def test_docker_desktop_staged_source_without_verifier_fails_closed():
+    problems = isolated_runner._verify_effective_config(
+        _mount_info(_mary_effective()), _mary_expected(), content_verifier=None)
+    assert any("cannot be content-verified without a trusted verifier" in item for item in problems)
+
+
+def test_docker_desktop_missing_or_unverifiable_digest_fails_closed():
+    missing, _ = _digest_verifier(expected={"/app": APP_DIGEST})
+    assert any("could not be independently verified" in item
+               for item in _mary_problems(_mary_effective(), verifier=missing))
+
+    unverifiable, _ = _digest_verifier(actual={"/app": APP_DIGEST})
+    assert any("could not be independently verified" in item
+               for item in _mary_problems(_mary_effective(), verifier=unverifiable))
+
+
+def test_non_staged_bind_source_is_not_accepted_by_content_verification():
+    verifier, calls = _digest_verifier()
+    problems = _mary_problems(_mary_effective(app_source="/tmp/other/app"), verifier=verifier)
+    assert any("bind source differs at /app" in item for item in problems)
+    # A non-staged source is rejected structurally; only the still-staged /asent-app is verified.
+    assert "/app" not in calls
+    assert calls == ["/asent-app"]
+
+
+def test_exported_mount_digest_uses_daemon_export_and_host_manifest(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "main.py").write_text("app = True\n")
+    expected = digest(manifest(source))
+    destination = tmp_path / "export"
+    destination.mkdir()
+
+    def fake_docker(_engine, args, timeout=10):
+        assert args[:1] == ["cp"]
+        assert args[1].endswith(":/app/.")
+        (Path(args[-1]) / "main.py").write_text("app = True\n")
+        return _result()
+
+    monkeypatch.setattr(isolated_runner, "_docker", fake_docker)
+    actual, problem = isolated_runner._exported_mount_digest("docker", "container", "/app", destination)
+    assert problem is None and actual == expected
+
+
+def test_mount_content_verifier_fails_closed_when_daemon_export_fails(monkeypatch):
+    monkeypatch.setattr(isolated_runner, "_docker", lambda *a, **k: _result(1, stderr="no such container"))
+    verifier = isolated_runner._mount_content_verifier("docker", "container", {"/app": APP_DIGEST})
+    ok, detail = verifier("/app")
+    assert ok is False and "could not export" in detail
 
