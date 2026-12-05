@@ -378,20 +378,43 @@ def _inspect_resource(engine, kind, name):
     return True, result.stdout[-1000:], result.returncode
 
 
+REMOVAL_CONFIRM_ATTEMPTS = 10
+REMOVAL_CONFIRM_INTERVAL_SECONDS = 0.2
+
+
 def _remove_resource(engine, kind, name):
-    """Always issue name-based removal, then independently verify absence."""
+    """Always issue name-based removal, then independently verify absence.
+
+    Docker can still report the resource immediately after removal: a container created with
+    --rm is removed asynchronously, and its volume cannot be removed until that finishes.
+    Retry the same name-based removal for a bounded period; if the resource is still present
+    afterwards the result stays unconfirmed, so the caller still fails closed.
+    """
     command = ["volume", "rm", "--force", name] if kind == "volume" else ["rm", "--force", name]
-    try:
-        removal = _docker(engine, command, timeout=20)
-        removal_code = removal.returncode
-        removal_error = removal.stderr[-1000:]
-    except (OSError, subprocess.SubprocessError) as exc:
-        removal_code = None
-        removal_error = str(exc)
-    exists, inspection, inspect_code = _inspect_resource(engine, kind, name)
+    removal_code = None
+    removal_error = None
+    exists = None
+    inspection = None
+    inspect_code = None
+    attempts = 0
+    while attempts < REMOVAL_CONFIRM_ATTEMPTS:
+        attempts += 1
+        try:
+            removal = _docker(engine, command, timeout=20)
+            removal_code = removal.returncode
+            removal_error = removal.stderr[-1000:]
+        except (OSError, subprocess.SubprocessError) as exc:
+            removal_code = None
+            removal_error = str(exc)
+        exists, inspection, inspect_code = _inspect_resource(engine, kind, name)
+        if exists is False:
+            break
+        if attempts < REMOVAL_CONFIRM_ATTEMPTS:
+            time.sleep(REMOVAL_CONFIRM_INTERVAL_SECONDS)
     return {"kind": kind, "name": name, "remove_returncode": removal_code,
             "remove_error": removal_error or None, "post_inspect_returncode": inspect_code,
-            "post_inspect": inspection, "confirmed_absent": exists is False}
+            "post_inspect": inspection, "confirmed_absent": exists is False,
+            "removal_attempts": attempts}
 
 
 def _cleanup_resources(engine, app_name, runner_name, volume_name, shutdown_log_path=None):
