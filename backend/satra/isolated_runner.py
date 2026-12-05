@@ -58,6 +58,93 @@ def _capability_set(values):
     return {str(value).upper().removeprefix("CAP_") for value in (values or [])}
 
 
+# Docker injects these runtime files as bind mounts on some engines (notably Docker Desktop)
+# without exposing them on others. Only Docker's own files are ignored; user-supplied mounts
+# are still compared strictly.
+DOCKER_RUNTIME_MOUNT_FILES = {"/etc/hosts": "hosts", "/etc/hostname": "hostname",
+                              "/etc/resolv.conf": "resolv.conf"}
+
+
+def _normalise_bind_source(value):
+    """Canonicalise a bind-mount source without changing its resolved location."""
+    if not value:
+        return value
+    normalised = str(value).replace("\\", "/")
+    try:
+        return str(Path(normalised).resolve())
+    except (OSError, RuntimeError):
+        return os.path.normpath(normalised)
+
+
+def _volume_name_from_source(value):
+    """Recover a named volume's identity from a mount source path when Docker omits Name."""
+    if not value:
+        return value
+    normalised = str(value).replace("\\", "/").rstrip("/")
+    parts = PurePosixPath(normalised).parts
+    if len(parts) >= 2 and parts[-1] == "_data":
+        return parts[-2]
+    return PurePosixPath(normalised).name
+
+
+def _canonical_mount(entry, *, observed):
+    """Normalise a bind/volume mount into the security-relevant fields we compare.
+
+    Docker Desktop may report the same mount as a volume Name, a volume Source path, an
+    empty Propagation or a differently-resolved bind path. Those are represented canonically
+    here so equivalent deployments compare equal while genuine differences remain visible.
+    """
+    if observed:
+        mount_type = (entry.get("Type") or "").lower() or None
+        target = entry.get("Destination")
+        source = entry.get("Source")
+        if mount_type == "volume":
+            source = entry.get("Name") or _volume_name_from_source(source)
+        elif mount_type == "bind":
+            source = _normalise_bind_source(source)
+        read_only = not bool(entry.get("RW"))
+        propagation = entry.get("Propagation") or ""
+    else:
+        mount_type = (entry.get("type") or "").lower() or None
+        target = entry.get("target")
+        source = entry.get("source")
+        if mount_type == "bind":
+            source = _normalise_bind_source(source)
+        elif mount_type == "volume" and isinstance(source, str) and "/" in source:
+            source = _volume_name_from_source(source)
+        read_only = bool(entry.get("read_only"))
+        propagation = ""
+    return {"type": mount_type, "source": source, "target": target,
+            "read_only": read_only, "propagation": propagation}
+
+
+def _is_docker_runtime_mount(mount):
+    """True only for Docker's own /etc/{hosts,hostname,resolv.conf} runtime bind mounts."""
+    expected_filename = DOCKER_RUNTIME_MOUNT_FILES.get(mount.get("target"))
+    if expected_filename is None:
+        return False
+    source = str(mount.get("source") or "").replace("\\", "/").rstrip("/")
+    return PurePosixPath(source).name == expected_filename
+
+
+# Docker Desktop on WSL2 stages host bind mounts under this opaque prefix before handing them
+# to the engine. The trailing component is a staging identifier, NOT a content digest.
+DOCKER_DESKTOP_STAGED_BIND_PREFIX = "/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/"
+
+
+def _is_docker_desktop_staged_source(value):
+    """True only for Docker Desktop's WSL bind-mount staging path (identity is never inferred)."""
+    if not value:
+        return False
+    return str(value).replace("\\", "/").startswith(DOCKER_DESKTOP_STAGED_BIND_PREFIX)
+
+
+def _canonical_propagation(value):
+    """Docker's default bind propagation is rprivate; an empty value means that default."""
+    text = str(value or "").strip().lower()
+    return "rprivate" if text in ("", "rprivate") else text
+
+
 def _launch_identity(*, image_id, bootstrap_sha256, protocol_sha256, seccomp_path,
                      seccomp_sha256, app_config, runner_config):
     """Canonical, content-addressed description of both container launch policies."""
@@ -86,8 +173,12 @@ def _inspect_container(engine, name):
         return None, "invalid docker inspect response: " + str(exc)
 
 
-def _verify_effective_config(info, expected):
-    """Compare observed Docker state with the controller's security-critical launch policy."""
+def _verify_effective_config(info, expected, content_verifier=None):
+    """Compare observed Docker state with the controller's security-critical launch policy.
+
+    A Docker Desktop staged bind source is accepted only when content_verifier independently
+    confirms the mounted content against trusted digests; the source path itself is never trusted.
+    """
     problems = []
     config = info.get("Config") or {}
     host = info.get("HostConfig") or {}
@@ -98,9 +189,14 @@ def _verify_effective_config(info, expected):
             (config.get("WorkingDir") or "") != expected["workdir"]):
         problems.append("container command, entrypoint, or working directory differs")
     log_config = host.get("LogConfig") or {}
-    if expected.get("log_config") and log_config.get("Config") != expected["log_config"]:
-        problems.append("container log configuration differs (observed=%r expected=%r)" %
-                        (log_config.get("Config"), expected["log_config"]))
+    if expected.get("log_config"):
+        expected_driver = expected.get("log_driver")
+        if expected_driver and log_config.get("Type") != expected_driver:
+            problems.append("container log driver differs (observed=%r expected=%r)" %
+                            (log_config.get("Type"), expected_driver))
+        if log_config.get("Config") != expected["log_config"]:
+            problems.append("container log configuration differs (observed=%r expected=%r)" %
+                            (log_config.get("Config"), expected["log_config"]))
     if config.get("User", "") != expected["user"]:
         problems.append("container user differs")
     env = {}
@@ -168,22 +264,101 @@ def _verify_effective_config(info, expected):
     if set(actual_tmpfs) != set(expected["tmpfs"]) or any(
             _tmpfs_options(actual_tmpfs.get(path, "")) != _tmpfs_options(options)
             for path, options in expected["tmpfs"].items()):
-        problems.append("container tmpfs settings differ")
+        problems.append("container tmpfs settings differ (intended=%r effective=%r)" %
+                        ({path: sorted(_tmpfs_options(options)) for path, options in expected["tmpfs"].items()},
+                         {path: sorted(_tmpfs_options(options)) for path, options in actual_tmpfs.items()}))
 
-    mounts = []
-    for item in info.get("Mounts") or []:
-        mount_type = item.get("Type")
-        source = item.get("Name") if mount_type == "volume" else item.get("Source")
-        if mount_type == "bind" and source:
-            source = str(Path(source).resolve())
-        mounts.append({"type": mount_type, "source": source, "target": item.get("Destination"),
-                       "read_only": not bool(item.get("RW"))})
-    if sorted(mounts, key=lambda item: item["target"] or "") != sorted(expected["mounts"], key=lambda item: item["target"]):
-        problems.append("effective container mounts differ")
+    intended_mounts = [_canonical_mount(item, observed=False) for item in expected["mounts"]]
+    effective_mounts = [_canonical_mount(item, observed=True) for item in (info.get("Mounts") or [])]
+    # tmpfs mounts are verified through HostConfig.Tmpfs; some engines also list them here.
+    effective_mounts = [item for item in effective_mounts
+                        if item["type"] != "tmpfs" and not _is_docker_runtime_mount(item)]
+
+    intended_by_target = {item["target"]: item for item in intended_mounts}
+    effective_by_target = {}
+    mount_problems = []
+    for item in effective_mounts:
+        if item["target"] in effective_by_target:
+            mount_problems.append("duplicate effective mount at %s" % item["target"])
+        else:
+            effective_by_target[item["target"]] = item
+    for target in sorted(set(intended_by_target) | set(effective_by_target)):
+        intended = intended_by_target.get(target)
+        effective = effective_by_target.get(target)
+        if intended is None:
+            mount_problems.append("unexpected mount at %s (type=%s read_only=%s)" %
+                                  (target, effective["type"], effective["read_only"]))
+            continue
+        if effective is None:
+            mount_problems.append("missing mount at %s" % target)
+            continue
+        if intended["type"] != effective["type"]:
+            mount_problems.append("mount type differs at %s (intended=%s effective=%s)" %
+                                  (target, intended["type"], effective["type"]))
+            continue
+        if intended["read_only"] != effective["read_only"]:
+            mount_problems.append("mount read-only state differs at %s (intended=%s effective=%s)" %
+                                  (target, intended["read_only"], effective["read_only"]))
+        if _canonical_propagation(intended["propagation"]) != _canonical_propagation(effective["propagation"]):
+            mount_problems.append("mount propagation differs at %s (intended=%r effective=%r)" %
+                                  (target, intended["propagation"], effective["propagation"]))
+        if intended["type"] == "volume":
+            if intended["source"] != effective["source"]:
+                mount_problems.append("volume identity differs at %s (intended=%s effective=%s)" %
+                                      (target, intended["source"], effective["source"]))
+        elif intended["type"] == "bind":
+            if intended["source"] == effective["source"]:
+                continue
+            if not _is_docker_desktop_staged_source(effective["source"]):
+                mount_problems.append("bind source differs at %s (intended=%s effective=%s)" %
+                                      (target, intended["source"], effective["source"]))
+                continue
+            if content_verifier is None:
+                mount_problems.append("staged bind mount at %s cannot be content-verified without a trusted verifier" % target)
+                continue
+            verified, detail = content_verifier(target)
+            if not verified:
+                mount_problems.append("staged bind mount content at %s could not be independently verified: %s" %
+                                      (target, detail))
+    if mount_problems:
+        problems.append("effective container mounts differ (intended=%s effective=%s): %s" %
+                        (json.dumps(intended_mounts, sort_keys=True),
+                         json.dumps(effective_mounts, sort_keys=True), "; ".join(mount_problems)))
     networks = set(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
     if networks and networks != {"none"}:
         problems.append("effective container network attachments differ")
     return problems
+
+
+def _exported_mount_digest(engine, container, target, destination):
+    """Digest a mount's content from a daemon export, hashed by this trusted host process.
+
+    The Docker daemon (not the untrusted application process) reads the mounted content, and
+    the manifest/digest is computed here on the host. Returns (digest, problem).
+    """
+    copied = _docker(engine, ["cp", container + ":" + target + "/.", str(destination)], timeout=30)
+    if copied.returncode != 0:
+        return None, "docker daemon could not export %s: %s" % (target, (copied.stderr or "")[-300:])
+    try:
+        return digest(manifest(destination)), None
+    except (OSError, ValueError) as exc:
+        return None, "exported content for %s cannot be manifested: %s" % (target, exc)
+
+
+def _mount_content_verifier(engine, container, expected_digests):
+    """Build a fail-closed verifier mapping each mount target to its own trusted digest."""
+    def verify(target):
+        expected = expected_digests.get(target)
+        if expected is None:
+            return False, "no trusted digest is defined for mount target " + str(target)
+        with tempfile.TemporaryDirectory(prefix="asent-mount-verify-") as verify_dir:
+            actual, problem = _exported_mount_digest(engine, container, target, verify_dir)
+        if problem:
+            return False, problem
+        if actual != expected:
+            return False, "content digest mismatch for %s (observed=%s expected=%s)" % (target, actual, expected)
+        return True, actual
+    return verify
 
 
 def _not_found(kind, stderr):
@@ -203,20 +378,43 @@ def _inspect_resource(engine, kind, name):
     return True, result.stdout[-1000:], result.returncode
 
 
+REMOVAL_CONFIRM_ATTEMPTS = 10
+REMOVAL_CONFIRM_INTERVAL_SECONDS = 0.2
+
+
 def _remove_resource(engine, kind, name):
-    """Always issue name-based removal, then independently verify absence."""
+    """Always issue name-based removal, then independently verify absence.
+
+    Docker can still report the resource immediately after removal: a container created with
+    --rm is removed asynchronously, and its volume cannot be removed until that finishes.
+    Retry the same name-based removal for a bounded period; if the resource is still present
+    afterwards the result stays unconfirmed, so the caller still fails closed.
+    """
     command = ["volume", "rm", "--force", name] if kind == "volume" else ["rm", "--force", name]
-    try:
-        removal = _docker(engine, command, timeout=20)
-        removal_code = removal.returncode
-        removal_error = removal.stderr[-1000:]
-    except (OSError, subprocess.SubprocessError) as exc:
-        removal_code = None
-        removal_error = str(exc)
-    exists, inspection, inspect_code = _inspect_resource(engine, kind, name)
+    removal_code = None
+    removal_error = None
+    exists = None
+    inspection = None
+    inspect_code = None
+    attempts = 0
+    while attempts < REMOVAL_CONFIRM_ATTEMPTS:
+        attempts += 1
+        try:
+            removal = _docker(engine, command, timeout=20)
+            removal_code = removal.returncode
+            removal_error = removal.stderr[-1000:]
+        except (OSError, subprocess.SubprocessError) as exc:
+            removal_code = None
+            removal_error = str(exc)
+        exists, inspection, inspect_code = _inspect_resource(engine, kind, name)
+        if exists is False:
+            break
+        if attempts < REMOVAL_CONFIRM_ATTEMPTS:
+            time.sleep(REMOVAL_CONFIRM_INTERVAL_SECONDS)
     return {"kind": kind, "name": name, "remove_returncode": removal_code,
             "remove_error": removal_error or None, "post_inspect_returncode": inspect_code,
-            "post_inspect": inspection, "confirmed_absent": exists is False}
+            "post_inspect": inspection, "confirmed_absent": exists is False,
+            "removal_attempts": attempts}
 
 
 def _cleanup_resources(engine, app_name, runner_name, volume_name, shutdown_log_path=None):
@@ -511,8 +709,15 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
             (service_source / "uds_protocol.py").write_bytes(protocol_bytes)
             bootstrap_sha256 = hashlib.sha256(bootstrap_bytes).hexdigest()
             protocol_sha256 = hashlib.sha256(protocol_bytes).hexdigest()
+            # Each bind mount has its own trusted tree digest; /app does not verify /asent-app.
+            service_snapshot_digest = digest(manifest(service_source))
             trusted_root, plugin_root = pytest_runner._trusted_layout(scratch, trusted_tests_dir, pytest_ini,
                                                                        trusted_data, extra_tests)
+            app_expected_mount_digests = {"/app": app_snapshot_digest,
+                                          "/asent-app": service_snapshot_digest}
+            runner_expected_mount_digests = {"/trusted": digest(manifest(trusted_root)),
+                                             "/asent": digest(manifest(plugin_root)),
+                                             "/results": digest(manifest(results))}
             app_command = ["python", "-I", "/asent-app/invoicehub_service.py"]
             app_env = {"ASENT_RUN_ID": run_id, "ASENT_SNAPSHOT_ID": snapshot_id,
                        "ASENT_EXECUTION_ID": execution_id}
@@ -557,7 +762,8 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
                 "seccomp_policy_digest": seccomp_policy_digest,
                 "memory_bytes": _memory_bytes(memory), "nano_cpus": 1_000_000_000, "pids_limit": 64,
                 "shm_bytes": 16 * 1024 * 1024, "auto_remove": True, "tmpfs": app_tmpfs,
-                "mounts": app_mounts, "workdir": "/app", "log_config": {"max-size": "1m", "max-file": "1"},
+                "mounts": app_mounts, "workdir": "/app",
+                "log_driver": "json-file", "log_config": {"max-size": "1m", "max-file": "1"},
             }
             runner_config = {
                 "image_id": image_id, "command": runner_command, "entrypoint": None, "user": runner_user,
@@ -593,6 +799,7 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
             common = ["--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                       *seccomp_args, "--memory", memory, "--cpus", "1", "--pids-limit", "64", "--shm-size", "16m"]
             app_create = [engine, "create", "--rm", "--name", app_name,
+                          "--log-driver", "json-file",
                           "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
                           "--label", "org.asent.satra.run=" + run_id,
                           "--label", "org.asent.satra.role=application",
@@ -630,7 +837,11 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
             if app_info is None:
                 raise _ExecutionAbort(_failure("application effective Docker configuration unavailable: " + inspect_error,
                                                container_evidence=container_evidence))
-            mismatches = _verify_effective_config(app_info, app_config)
+            container_evidence["expected_mount_content_digests"] = {
+                "application": app_expected_mount_digests, "trusted_runner": runner_expected_mount_digests}
+            mismatches = _verify_effective_config(
+                app_info, app_config,
+                content_verifier=_mount_content_verifier(engine, app_name, app_expected_mount_digests))
             container_evidence["effective_runtime_config"]["application"] = {
                 "verified": not mismatches, "mismatches": mismatches, "observed_image_id": app_info.get("Image"),
                 "network_mode": (app_info.get("HostConfig") or {}).get("NetworkMode"),
@@ -670,7 +881,9 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
             if runner_info is None:
                 raise _ExecutionAbort(_failure("trusted runner effective Docker configuration unavailable: " + inspect_error,
                                                container_evidence=container_evidence))
-            mismatches = _verify_effective_config(runner_info, runner_config)
+            mismatches = _verify_effective_config(
+                runner_info, runner_config,
+                content_verifier=_mount_content_verifier(engine, runner_name, runner_expected_mount_digests))
             container_evidence["effective_runtime_config"]["trusted_runner"] = {
                 "verified": not mismatches, "mismatches": mismatches, "observed_image_id": runner_info.get("Image"),
                 "network_mode": (runner_info.get("HostConfig") or {}).get("NetworkMode"),
