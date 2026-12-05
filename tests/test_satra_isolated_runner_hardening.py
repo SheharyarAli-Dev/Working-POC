@@ -228,3 +228,134 @@ def test_copied_snapshot_mismatch_aborts_before_any_docker_resource_creation(tmp
     assert result["container_evidence"]["copied_app_snapshot_digest"] != result["container_evidence"]["app_snapshot_digest"]
     assert not any(command[:2] == ["volume", "create"] or command[:1] == ["create"] for command in state["commands"])
 
+
+def _mount_expected(**overrides):
+    expected = {"image_id": "sha256:image", "command": ["python"], "workdir": "/app", "user": "",
+                "env": {"ASENT_RUN_ID": "r"}, "labels": {"role": "application"},
+                "cap_add": ["CHOWN", "SETUID"], "group_add": [], "memory_bytes": 1024,
+                "nano_cpus": 1_000_000_000, "pids_limit": 64, "shm_bytes": 16 * 1024 * 1024,
+                "security_options": [], "tmpfs": {},
+                "mounts": [
+                    {"type": "bind", "source": "/tmp/scratch/app", "target": "/app", "read_only": True},
+                    {"type": "bind", "source": "/tmp/scratch/asent-app", "target": "/asent-app", "read_only": True},
+                    {"type": "volume", "source": "asent-satra-uds-abc", "target": "/run/asent", "read_only": False},
+                ]}
+    expected.update(overrides)
+    return expected
+
+
+def _mount_info(mounts, *, log_config=None):
+    return {"Image": "sha256:image",
+            "Config": {"Image": "sha256:image", "Cmd": ["python"], "Entrypoint": [], "WorkingDir": "/app",
+                       "User": "", "Env": ["ASENT_RUN_ID=r"], "Labels": {"role": "application"}},
+            "HostConfig": {"NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False,
+                           "CapDrop": ["ALL"], "CapAdd": ["CHOWN", "SETUID"], "GroupAdd": [], "Memory": 1024,
+                           "NanoCpus": 1_000_000_000, "PidsLimit": 64, "ShmSize": 16 * 1024 * 1024,
+                           "AutoRemove": True, "PidMode": "", "SecurityOpt": [], "Tmpfs": {},
+                           "LogConfig": log_config or {"Type": "json-file", "Config": {}}},
+            "Mounts": mounts, "NetworkSettings": {"Networks": {}}}
+
+
+def _base_mounts():
+    return [
+        {"Type": "bind", "Source": "/tmp/scratch/app", "Destination": "/app", "RW": False,
+         "Propagation": "rprivate"},
+        {"Type": "bind", "Source": "/tmp/scratch/asent-app", "Destination": "/asent-app", "RW": False,
+         "Propagation": "rprivate"},
+        {"Type": "volume", "Name": "asent-satra-uds-abc",
+         "Source": "/var/lib/docker/volumes/asent-satra-uds-abc/_data",
+         "Destination": "/run/asent", "RW": True, "Propagation": ""},
+    ]
+
+
+def test_application_container_explicitly_selects_json_file_logging(tmp_path, monkeypatch):
+    result, _ = _runner_case(tmp_path, monkeypatch, "volume_create_timeout")
+    command = result["container_evidence"]["application_command"]
+    assert "--log-driver" in command
+    assert command[command.index("--log-driver") + 1] == "json-file"
+    assert command[command.index("--log-opt") + 1] == "max-size=1m"
+    assert "max-file=1" in command
+    launch = result["container_evidence"]["intended_launch_configuration"]["application"]
+    assert launch["log_driver"] == "json-file"
+    assert launch["log_config"] == {"max-size": "1m", "max-file": "1"}
+
+
+def test_effective_log_driver_and_options_are_verified():
+    expected = _mount_expected(log_driver="json-file", log_config={"max-size": "1m", "max-file": "1"})
+    matching = _mount_info(_base_mounts(), log_config={"Type": "json-file",
+                                                       "Config": {"max-size": "1m", "max-file": "1"}})
+    assert isolated_runner._verify_effective_config(matching, expected) == []
+
+    wrong_driver = _mount_info(_base_mounts(), log_config={"Type": "local",
+                                                           "Config": {"max-size": "1m", "max-file": "1"}})
+    problems = isolated_runner._verify_effective_config(wrong_driver, expected)
+    assert any("container log driver differs" in item for item in problems)
+
+    wrong_options = _mount_info(_base_mounts(), log_config={"Type": "json-file", "Config": {"max-size": "2m"}})
+    problems = isolated_runner._verify_effective_config(wrong_options, expected)
+    assert any("container log configuration differs" in item for item in problems)
+
+
+def test_equivalent_mount_representations_are_accepted():
+    expected = _mount_expected()
+
+    # Baseline: matching mounts with Docker's normal representation.
+    assert isolated_runner._verify_effective_config(_mount_info(_base_mounts()), expected) == []
+
+    # Volume reported by Source only (no Name), as some engines do.
+    volume_without_name = _base_mounts()
+    volume_without_name[2] = {"Type": "volume",
+                              "Source": "/var/lib/docker/volumes/asent-satra-uds-abc/_data",
+                              "Destination": "/run/asent", "RW": True}
+    assert isolated_runner._verify_effective_config(_mount_info(volume_without_name), expected) == []
+
+    # tmpfs surfaced inside .Mounts; verified separately through HostConfig.Tmpfs.
+    tmpfs_listed = _base_mounts() + [{"Type": "tmpfs", "Destination": "/tmp", "RW": True}]
+    assert isolated_runner._verify_effective_config(_mount_info(tmpfs_listed), expected) == []
+
+    # Docker Desktop may surface its own /etc runtime files; ignore only Docker's files.
+    runtime_listed = _base_mounts() + [
+        {"Type": "bind", "Source": "/var/lib/docker/containers/abc/hosts", "Destination": "/etc/hosts", "RW": False},
+        {"Type": "bind", "Source": "/var/lib/docker/containers/abc/hostname", "Destination": "/etc/hostname", "RW": False},
+        {"Type": "bind", "Source": "/var/lib/docker/containers/abc/resolv.conf", "Destination": "/etc/resolv.conf", "RW": False},
+    ]
+    assert isolated_runner._verify_effective_config(_mount_info(runtime_listed), expected) == []
+
+    # Bind source with a trailing slash normalises to the same resolved path.
+    trailing_slash = _base_mounts()
+    trailing_slash[0] = {"Type": "bind", "Source": "/tmp/scratch/app/", "Destination": "/app", "RW": False}
+    assert isolated_runner._verify_effective_config(_mount_info(trailing_slash), expected) == []
+
+
+def test_genuine_mount_mismatches_are_rejected_with_full_diagnostic():
+    expected = _mount_expected()
+
+    # A writable /app mount must fail closed.
+    writable_app = _base_mounts()
+    writable_app[0] = {"Type": "bind", "Source": "/tmp/scratch/app", "Destination": "/app", "RW": True}
+    problems = isolated_runner._verify_effective_config(_mount_info(writable_app), expected)
+    assert any("effective container mounts differ" in item for item in problems)
+    mount_problem = next(item for item in problems if "effective container mounts differ" in item)
+    assert "intended=" in mount_problem and "effective=" in mount_problem
+    assert "/app" in mount_problem and '"propagation"' in mount_problem
+
+    # An extra unexpected writable bind mount must fail closed.
+    extra_mount = _base_mounts() + [
+        {"Type": "bind", "Source": "/tmp/evil", "Destination": "/data", "RW": True}]
+    problems = isolated_runner._verify_effective_config(_mount_info(extra_mount), expected)
+    assert any("effective container mounts differ" in item for item in problems)
+
+    # A different socket volume identity must fail closed.
+    wrong_volume = _base_mounts()
+    wrong_volume[2] = {"Type": "volume", "Name": "some-other-volume",
+                       "Source": "/var/lib/docker/volumes/some-other-volume/_data",
+                       "Destination": "/run/asent", "RW": True}
+    problems = isolated_runner._verify_effective_config(_mount_info(wrong_volume), expected)
+    assert any("effective container mounts differ" in item for item in problems)
+
+    # The /etc runtime filter is narrow: a non-Docker source over /etc/hosts is still a mismatch.
+    hostile_etc = _base_mounts() + [
+        {"Type": "bind", "Source": "/tmp/scratch/evil-hosts", "Destination": "/etc/hosts", "RW": True}]
+    problems = isolated_runner._verify_effective_config(_mount_info(hostile_etc), expected)
+    assert any("effective container mounts differ" in item for item in problems)
+

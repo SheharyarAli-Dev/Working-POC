@@ -58,6 +58,75 @@ def _capability_set(values):
     return {str(value).upper().removeprefix("CAP_") for value in (values or [])}
 
 
+# Docker injects these runtime files as bind mounts on some engines (notably Docker Desktop)
+# without exposing them on others. Only Docker's own files are ignored; user-supplied mounts
+# are still compared strictly.
+DOCKER_RUNTIME_MOUNT_FILES = {"/etc/hosts": "hosts", "/etc/hostname": "hostname",
+                              "/etc/resolv.conf": "resolv.conf"}
+
+
+def _normalise_bind_source(value):
+    """Canonicalise a bind-mount source without changing its resolved location."""
+    if not value:
+        return value
+    normalised = str(value).replace("\\", "/")
+    try:
+        return str(Path(normalised).resolve())
+    except (OSError, RuntimeError):
+        return os.path.normpath(normalised)
+
+
+def _volume_name_from_source(value):
+    """Recover a named volume's identity from a mount source path when Docker omits Name."""
+    if not value:
+        return value
+    normalised = str(value).replace("\\", "/").rstrip("/")
+    parts = PurePosixPath(normalised).parts
+    if len(parts) >= 2 and parts[-1] == "_data":
+        return parts[-2]
+    return PurePosixPath(normalised).name
+
+
+def _canonical_mount(entry, *, observed):
+    """Normalise a bind/volume mount into the security-relevant fields we compare.
+
+    Docker Desktop may report the same mount as a volume Name, a volume Source path, an
+    empty Propagation or a differently-resolved bind path. Those are represented canonically
+    here so equivalent deployments compare equal while genuine differences remain visible.
+    """
+    if observed:
+        mount_type = (entry.get("Type") or "").lower() or None
+        target = entry.get("Destination")
+        source = entry.get("Source")
+        if mount_type == "volume":
+            source = entry.get("Name") or _volume_name_from_source(source)
+        elif mount_type == "bind":
+            source = _normalise_bind_source(source)
+        read_only = not bool(entry.get("RW"))
+        propagation = entry.get("Propagation") or ""
+    else:
+        mount_type = (entry.get("type") or "").lower() or None
+        target = entry.get("target")
+        source = entry.get("source")
+        if mount_type == "bind":
+            source = _normalise_bind_source(source)
+        elif mount_type == "volume" and isinstance(source, str) and "/" in source:
+            source = _volume_name_from_source(source)
+        read_only = bool(entry.get("read_only"))
+        propagation = ""
+    return {"type": mount_type, "source": source, "target": target,
+            "read_only": read_only, "propagation": propagation}
+
+
+def _is_docker_runtime_mount(mount):
+    """True only for Docker's own /etc/{hosts,hostname,resolv.conf} runtime bind mounts."""
+    expected_filename = DOCKER_RUNTIME_MOUNT_FILES.get(mount.get("target"))
+    if expected_filename is None:
+        return False
+    source = str(mount.get("source") or "").replace("\\", "/").rstrip("/")
+    return PurePosixPath(source).name == expected_filename
+
+
 def _launch_identity(*, image_id, bootstrap_sha256, protocol_sha256, seccomp_path,
                      seccomp_sha256, app_config, runner_config):
     """Canonical, content-addressed description of both container launch policies."""
@@ -98,9 +167,14 @@ def _verify_effective_config(info, expected):
             (config.get("WorkingDir") or "") != expected["workdir"]):
         problems.append("container command, entrypoint, or working directory differs")
     log_config = host.get("LogConfig") or {}
-    if expected.get("log_config") and log_config.get("Config") != expected["log_config"]:
-        problems.append("container log configuration differs (observed=%r expected=%r)" %
-                        (log_config.get("Config"), expected["log_config"]))
+    if expected.get("log_config"):
+        expected_driver = expected.get("log_driver")
+        if expected_driver and log_config.get("Type") != expected_driver:
+            problems.append("container log driver differs (observed=%r expected=%r)" %
+                            (log_config.get("Type"), expected_driver))
+        if log_config.get("Config") != expected["log_config"]:
+            problems.append("container log configuration differs (observed=%r expected=%r)" %
+                            (log_config.get("Config"), expected["log_config"]))
     if config.get("User", "") != expected["user"]:
         problems.append("container user differs")
     env = {}
@@ -168,18 +242,28 @@ def _verify_effective_config(info, expected):
     if set(actual_tmpfs) != set(expected["tmpfs"]) or any(
             _tmpfs_options(actual_tmpfs.get(path, "")) != _tmpfs_options(options)
             for path, options in expected["tmpfs"].items()):
-        problems.append("container tmpfs settings differ")
+        problems.append("container tmpfs settings differ (intended=%r effective=%r)" %
+                        ({path: sorted(_tmpfs_options(options)) for path, options in expected["tmpfs"].items()},
+                         {path: sorted(_tmpfs_options(options)) for path, options in actual_tmpfs.items()}))
 
-    mounts = []
-    for item in info.get("Mounts") or []:
-        mount_type = item.get("Type")
-        source = item.get("Name") if mount_type == "volume" else item.get("Source")
-        if mount_type == "bind" and source:
-            source = str(Path(source).resolve())
-        mounts.append({"type": mount_type, "source": source, "target": item.get("Destination"),
-                       "read_only": not bool(item.get("RW"))})
-    if sorted(mounts, key=lambda item: item["target"] or "") != sorted(expected["mounts"], key=lambda item: item["target"]):
-        problems.append("effective container mounts differ")
+    comparison_keys = ("type", "source", "target", "read_only")
+    intended_mounts = [_canonical_mount(item, observed=False) for item in expected["mounts"]]
+    effective_mounts = [_canonical_mount(item, observed=True) for item in (info.get("Mounts") or [])]
+    # tmpfs mounts are verified through HostConfig.Tmpfs; some engines also list them here.
+    effective_mounts = [item for item in effective_mounts
+                        if item["type"] != "tmpfs" and not _is_docker_runtime_mount(item)]
+
+    def _mount_key(item):
+        return (item.get("target") or "", item.get("type") or "", item.get("source") or "")
+
+    intended_comparison = sorted(({key: item[key] for key in comparison_keys} for item in intended_mounts),
+                                 key=_mount_key)
+    effective_comparison = sorted(({key: item[key] for key in comparison_keys} for item in effective_mounts),
+                                  key=_mount_key)
+    if intended_comparison != effective_comparison:
+        problems.append("effective container mounts differ (intended=%s effective=%s)" %
+                        (json.dumps(intended_mounts, sort_keys=True),
+                         json.dumps(effective_mounts, sort_keys=True)))
     networks = set(((info.get("NetworkSettings") or {}).get("Networks") or {}).keys())
     if networks and networks != {"none"}:
         problems.append("effective container network attachments differ")
@@ -557,7 +641,8 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
                 "seccomp_policy_digest": seccomp_policy_digest,
                 "memory_bytes": _memory_bytes(memory), "nano_cpus": 1_000_000_000, "pids_limit": 64,
                 "shm_bytes": 16 * 1024 * 1024, "auto_remove": True, "tmpfs": app_tmpfs,
-                "mounts": app_mounts, "workdir": "/app", "log_config": {"max-size": "1m", "max-file": "1"},
+                "mounts": app_mounts, "workdir": "/app",
+                "log_driver": "json-file", "log_config": {"max-size": "1m", "max-file": "1"},
             }
             runner_config = {
                 "image_id": image_id, "command": runner_command, "entrypoint": None, "user": runner_user,
@@ -593,6 +678,7 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
             common = ["--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                       *seccomp_args, "--memory", memory, "--cpus", "1", "--pids-limit", "64", "--shm-size", "16m"]
             app_create = [engine, "create", "--rm", "--name", app_name,
+                          "--log-driver", "json-file",
                           "--log-opt", "max-size=1m", "--log-opt", "max-file=1",
                           "--label", "org.asent.satra.run=" + run_id,
                           "--label", "org.asent.satra.role=application",
