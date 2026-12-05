@@ -533,3 +533,46 @@ def test_mount_content_verifier_fails_closed_when_daemon_export_fails(monkeypatc
     ok, detail = verifier("/app")
     assert ok is False and "could not export" in detail
 
+
+def test_remove_resource_retries_removal_while_resource_is_still_visible(monkeypatch):
+    removal_commands = []
+    sleeps = []
+    inspections = iter([True, True, False])
+
+    def fake_docker(_engine, args, timeout=20):
+        removal_commands.append(args)
+        return _result()
+
+    monkeypatch.setattr(isolated_runner, "_docker", fake_docker)
+    monkeypatch.setattr(isolated_runner, "_inspect_resource",
+                        lambda *_args: (next(inspections), "present", 0))
+    monkeypatch.setattr(isolated_runner.time, "sleep", sleeps.append)
+
+    record = isolated_runner._remove_resource("docker", "volume", "asent-satra-uds-test")
+
+    assert record["confirmed_absent"] is True
+    assert record["removal_attempts"] == 3
+    assert len(removal_commands) == 3
+    assert sleeps == [isolated_runner.REMOVAL_CONFIRM_INTERVAL_SECONDS] * 2
+
+
+def test_remove_resource_stays_unconfirmed_after_bounded_retries(monkeypatch):
+    removals = []
+    sleeps = []
+
+    def fake_docker(_engine, args, timeout=20):
+        removals.append(args)
+        return _result(1, stderr="volume is in use")
+
+    monkeypatch.setattr(isolated_runner, "_docker", fake_docker)
+    monkeypatch.setattr(isolated_runner, "_inspect_resource", lambda *_args: (True, "present", 0))
+    monkeypatch.setattr(isolated_runner.time, "sleep", sleeps.append)
+
+    record = isolated_runner._remove_resource("docker", "volume", "asent-satra-uds-test")
+
+    assert record["confirmed_absent"] is False
+    assert record["remove_returncode"] == 1
+    assert record["removal_attempts"] == isolated_runner.REMOVAL_CONFIRM_ATTEMPTS
+    assert len(removals) == isolated_runner.REMOVAL_CONFIRM_ATTEMPTS
+    assert len(sleeps) == isolated_runner.REMOVAL_CONFIRM_ATTEMPTS - 1
+
