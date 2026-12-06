@@ -130,6 +130,24 @@ def gate(tmp_path, base_kwargs=None, head_kwargs=None):
     return status, details, uncertainty
 
 
+def test_unavailable_container_runtime_details_are_preserved(tmp_path, monkeypatch):
+    probes = {
+        "docker": {
+            "available": False,
+            "path": "/usr/bin/docker",
+            "reason": "Command '['docker', 'info']' timed out after 20 seconds",
+        },
+        "podman": {"available": False, "path": None, "reason": "podman not found on PATH"},
+    }
+    monkeypatch.setattr(pytest_runner, "availability", lambda: probes)
+
+    status, details, _ = gate(tmp_path)
+
+    assert status == "INCONCLUSIVE"
+    assert details["runtime_probes"] == probes
+    assert details["executions"] == {}
+
+
 def test_secure_change_is_accepted_and_the_mutant_is_killed(tmp_path, container_on_host):
     status, details, uncertainty = gate(tmp_path)
     assert status == "ACCEPT", details["reason"]

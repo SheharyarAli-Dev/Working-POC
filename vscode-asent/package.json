@@ -2,7 +2,7 @@
   "name": "asent-vscode",
   "displayName": "ASENT",
   "description": "Shows the ASENT gate decision (ACCEPT / REVIEW / BLOCK) of the installed asent CLI inside VS Code.",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "publisher": "asent-fyp",
   "license": "MIT",
   "repository": {
@@ -22,7 +22,7 @@
   ],
   "main": "./out/src/extension.js",
   "activationEvents": [
-    "workspaceContains:.asent/**",
+    "workspaceContains:.asent/config.json",
     "workspaceContains:asent-report.json"
   ],
   "capabilities": {

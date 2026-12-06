@@ -42,9 +42,20 @@ NO_BASE = ("no base commit: the repository has no origin/HEAD and no 'main' or '
 def _tools():
     try:
         from backend.integrations.tooling import availability
-        return {name: bool(info.get("available")) for name, info in availability().items()}
+        probes = availability()
+        tools = {name: bool(info.get("available")) for name, info in probes.items()}
+        diagnostics = {}
+        for name, info in probes.items():
+            if tools[name]:
+                continue
+            reason = info.get("reason")
+            if not reason:
+                reason = "probe failed without a diagnostic"
+            diagnostics[name] = {"path": info.get("path"), "reason": str(reason)}
+        return tools, diagnostics
     except Exception as exc:  # tool probing must never decide anything
-        return {"error": f"{type(exc).__name__}: {exc}"}
+        error = f"{type(exc).__name__}: {exc}"
+        return {"error": error}, {"error": error}
 
 
 def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir=False, runtime_dir=None):
@@ -55,7 +66,8 @@ def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir
               "repository": str(repository.resolve()), "base": {"ref": base, "sha": None}, "head": {"ref": head, "sha": None},
               "decision": "REVIEW", "exit_code": 2, "reasons": [], "modules": module_rows(None, []),
               "config": {"digest": None, "source": None, "problems": [], "changed_in_head": None},
-              "coverage": {}, "tools": {}, "data_dir": None, "run_id": None, "assurance": None}
+              "coverage": {}, "tools": {}, "tool_diagnostics": {}, "data_dir": None,
+              "run_id": None, "assurance": None}
     if runtime_dir is not None:
         persistent_runtime = Path(runtime_dir).expanduser().resolve()
         persistent_runtime.mkdir(parents=True, exist_ok=True)
@@ -105,7 +117,7 @@ def run_gate(repository, base, head, output_dir=".", data_dir=None, keep_workdir
         shutil.rmtree(exports, ignore_errors=True)
         if runtime_dir is None and data_dir is None and not keep_workdir:
             shutil.rmtree(work, ignore_errors=True)
-    report["tools"] = _tools()
+    report["tools"], report["tool_diagnostics"] = _tools()
     report["exit_code"] = EXIT_CODES.get(report["decision"], 2)
     try:
         out = Path(output_dir)

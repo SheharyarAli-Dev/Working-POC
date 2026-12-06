@@ -32,8 +32,8 @@ describe("package.json manifest", () => {
     assert.deepStrictEqual(manifest.extensionKind, ["workspace"]);
   });
 
-  it("activates only for a folder with .asent/ or asent-report.json (commands activate implicitly)", () => {
-    assert.deepStrictEqual(manifest.activationEvents.sort(), ["workspaceContains:.asent/**", "workspaceContains:asent-report.json"]);
+  it("activates only for a folder with .asent/config.json or asent-report.json (commands activate implicitly)", () => {
+    assert.deepStrictEqual(manifest.activationEvents.sort(), ["workspaceContains:.asent/config.json", "workspaceContains:asent-report.json"]);
   });
 
   it("supports untrusted folders only in limited mode, and ignores a workspace asent.path there", () => {

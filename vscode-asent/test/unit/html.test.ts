@@ -32,8 +32,10 @@ describe("panel HTML", () => {
 
   it("ACCEPT: big banner, three cards, commits and config digest", () => {
     const raw = fixtureJson("reports", "accept.json");
-    const html = render("accept.json");
+    raw.run_id = "gate-run-42";
+    const html = renderPanel(parseReport(JSON.stringify(raw)), { nonce: NONCE });
     assert.match(html, /<section class="banner accept"[^>]*>\s*<h1>ACCEPT<\/h1>/);
+    assert.ok(html.includes("run gate-run-42"));
     for (const title of ["CAVR", "SATRA-RV", "SABLE"]) assert.ok(html.includes(`<h2>${title}</h2>`), title);
     assert.ok(html.includes(raw.base.sha) && html.includes(raw.head.sha) && html.includes(raw.config.digest));
     assert.ok(html.includes("not assessed (disabled by base config)"));

@@ -240,6 +240,7 @@ def test_report_identifies_the_exact_commits_and_config(tmp_path):
     assert report["base"] == {"ref": "base", "sha": git(repo.root, "rev-parse", "base")}
     assert report["head"] == {"ref": "head", "sha": git(repo.root, "rev-parse", "head")}
     assert report["config"]["digest"] and report["config"]["problems"] == []
+    assert isinstance(report["tool_diagnostics"], dict)
     assert report["assurance"]["schema"] == "asent.assurance.v1"
     assert [line.split("|")[1].strip() for line in summary.splitlines() if line.startswith("| ") and not line.startswith("| Module")
             and not line.startswith("|---")] == ["CAVR", "SATRA", "SABLE"]

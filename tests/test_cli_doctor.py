@@ -6,6 +6,7 @@ shape. Every command doctor may run is read-only: `git --version`, `docker info`
 `docker image inspect`; it never builds, pulls, runs containers or calls sudo.
 """
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -90,14 +91,38 @@ def test_daemon_down():
     assert check(result, "image:asent-satra-runner:local")["status"] == "skipped"
 
 
+def test_docker_probe_uses_20_seconds_and_keeps_timeout_diagnostic(monkeypatch):
+    calls = []
+
+    def run(argv, *, capture_output, text, timeout):
+        calls.append((list(argv), timeout))
+        if argv[:2] == ["docker", "info"]:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(doctor.subprocess, "run", run)
+    result = doctor.run_checks(which=Machine().which, run=doctor._run, version_info=(3, 12, 4))
+
+    daemon = check(result, "docker-daemon")
+    docker_probe = next(timeout for argv, timeout in calls if argv[:2] == ["docker", "info"])
+    assert docker_probe == 20
+    assert daemon["status"] == "missing"
+    assert "TimeoutExpired" in daemon["detail"] and "timed out" in daemon["detail"]
+
+
 def test_missing_image_prints_the_exact_build_command_with_packaged_paths():
     result = run_doctor(Machine(images=("asent-sandbox:local",)))
     image = check(result, "image:asent-satra-runner:local")
     assert result["ready"] is False and image["status"] == "missing"
-    assert image["fix"] == (f"docker build -t asent-satra-runner:local -f {ASSETS / 'docker/satra-runner.Dockerfile'} "
-                            f"{ASSETS / 'docker'}")
+    assert image["fix"] == (
+        f"docker build -t asent-satra-runner:local -f {shlex.quote(str(ASSETS / 'docker/satra-runner.Dockerfile'))} "
+        f"{shlex.quote(str(ASSETS / 'docker'))}"
+    )
     sandbox = doctor.build_command("asent-sandbox:local")
-    assert sandbox == f"docker build -t asent-sandbox:local -f {ASSETS / 'docker/sandbox.Dockerfile'} {ASSETS}"
+    assert sandbox == (
+        f"docker build -t asent-sandbox:local -f {shlex.quote(str(ASSETS / 'docker/sandbox.Dockerfile'))} "
+        f"{shlex.quote(str(ASSETS))}"
+    )
     assert check(result, "image:asent-sandbox:local")["status"] == "ok"
 
 

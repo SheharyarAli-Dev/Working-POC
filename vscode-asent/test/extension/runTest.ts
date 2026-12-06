@@ -24,7 +24,7 @@ export const VSCODE_VERSION = "1.95.3";
 function workspace(name: string, workspaceSettings: object): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `asent-ext-${name}-`));
   fs.mkdirSync(path.join(dir, ".asent"));
-  fs.writeFileSync(path.join(dir, ".asent", "config.json"), "{}\n"); // only so that workspaceContains:.asent/** activates
+  fs.writeFileSync(path.join(dir, ".asent", "config.json"), "{}\n"); // only so that workspaceContains:.asent/config.json activates
   fs.writeFileSync(path.join(dir, "requirements.txt"), "pypdf==6.19.0\nreqeusts==2.31.0\n");
   fs.mkdirSync(path.join(dir, ".githooks"));
   fs.writeFileSync(path.join(dir, ".githooks", "pre-commit"), "#!/bin/sh\n"); // the stub answers for asent; nothing runs this file

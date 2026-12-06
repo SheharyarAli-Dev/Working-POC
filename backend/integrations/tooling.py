@@ -34,13 +34,15 @@ def availability():
     for name in ('git','strace','docker','podman','terraform','checkov','bandit','semgrep','ollama','bpftrace'):
         path=resolve_terraform() if name=='terraform' else shutil.which(name)
         out[name]={'available':bool(path),'path':path}
+        if not path:
+            out[name]['reason']=f'{name} not found on PATH'
     for name in ('docker','podman'):
         if out[name]['available']:
             try:
-                p=subprocess.run([name,'info'],capture_output=True,text=True,timeout=4)
+                p=subprocess.run([name,'info'],capture_output=True,text=True,timeout=20)
                 out[name]['available']=p.returncode==0
-                out[name]['reason']=None if p.returncode==0 else p.stderr[-300:]
-            except Exception as e:out[name]['available']=False;out[name]['reason']=str(e)
+                out[name]['reason']=None if p.returncode==0 else (p.stderr[-300:] or f'{name} info exited with status {p.returncode}')
+            except Exception as e:out[name]['available']=False;out[name]['reason']=str(e) or type(e).__name__
     if importlib.util.find_spec('bandit') is not None:out['bandit']={'available':True,'path':sys.executable+' -m bandit','backend':'Python module in active interpreter'}
     out['strace']['installed']=bool(out['strace']['path'])
     out['strace']['available'],out['strace']['reason']=strace_status(out['strace']['path'])

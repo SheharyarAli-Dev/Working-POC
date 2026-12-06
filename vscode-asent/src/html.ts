@@ -120,7 +120,7 @@ function renderCliSummary(report: GateReport): string {
   return `
 <section class="banner ${d.toLowerCase()}" aria-label="Gate decision">
   <h1>${d}</h1>
-  <div class="sub">exit ${report.exitCode ?? "—"} · ${e(report.generatedAt)} · ASENT ${e(report.asentVersion)}</div>
+  <div class="sub">run ${e(report.runId, "unknown")} · exit ${report.exitCode ?? "—"} · ${e(report.generatedAt)} · ASENT ${e(report.asentVersion)}</div>
   ${reasons}
 </section>
 <section class="cards">

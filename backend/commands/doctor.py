@@ -18,7 +18,7 @@ import sys
 from backend.config import ASSETS, DATA, INSTALLED, ROOT, VERSION
 
 MIN_PYTHON = (3, 12)
-TIMEOUT = 15
+TIMEOUT = 20
 # image -> (Dockerfile, build context), both relative to ASSETS; the same commands as scripts/satra_build_sandbox.sh
 IMAGES = {
     "asent-sandbox:local": ("docker/sandbox.Dockerfile", "."),
