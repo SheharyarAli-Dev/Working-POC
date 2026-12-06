@@ -226,6 +226,18 @@ def analyze_configured(context, outdir, emit):
         }
 
     caps = pytest_runner.availability()
+    details["runtime_probes"] = {}
+    for name in ("docker", "podman"):
+        probe = caps.get(name) or {}
+        available = bool(probe.get("available"))
+        reason = probe.get("reason")
+        if not available and not reason:
+            reason = f"{name} not found on PATH" if not probe.get("path") else "probe failed without a diagnostic"
+        details["runtime_probes"][name] = {
+            "available": available,
+            "path": probe.get("path"),
+            "reason": reason,
+        }
     engine = next((name for name in ("docker", "podman") if caps.get(name, {}).get("available")), None)
     if engine is None:
         return "INCONCLUSIVE", {**details, "reason": NO_ENGINE, "executions": {}}, [NO_ENGINE]

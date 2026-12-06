@@ -109,6 +109,20 @@ def test_partial_creation_timeout_always_cleans_by_preallocated_names(tmp_path, 
         assert "timed out" in result["reason"].lower()
     elif failure == "app_create_timeout":
         assert "timed out" in result["reason"].lower()
+        app_create = next(command for command in state["commands"]
+                          if command[:1] == ["create"] and command[command.index("--name") + 1] == evidence["app_name"])
+        mounts = [app_create[index + 1] for index, value in enumerate(app_create[:-1]) if value == "-v"]
+        bind_mounts = {target: source for source, target, mode in (mount.rsplit(":", 2) for mount in mounts)
+                       if target in ("/app", "/asent-app") and mode == "ro"}
+        assert set(bind_mounts) == {"/app", "/asent-app"}
+        assert all(Path(source).is_relative_to(Path.home()) for source in bind_mounts.values())
+        runner_mounts = result["container_evidence"]["runner_mounts"]
+        runner_sources = {mount["target"]: Path(mount["source"]) for mount in runner_mounts
+                          if mount["target"] in ("/trusted", "/asent")}
+        assert set(runner_sources) == {"/trusted", "/asent"}
+        assert all(source.is_relative_to(Path.home()) for source in runner_sources.values())
+        assert {Path(source).parent for source in bind_mounts.values()}.isdisjoint(
+            {source.parent for source in runner_sources.values()})
     else:
             assert "timed out" in result["reason"].lower()
 

@@ -5,6 +5,16 @@ gate runs. It holds for every trusted run: base, head and counterfactual. Why it
 [harness-isolation.md](harness-isolation.md). Code: `backend/satra/pytest_runner.py::_trusted_layout`,
 `backend/satra/trusted_run_plugin.py`, `backend/satra/trusted_data.py`.
 
+## Select the application adapter
+
+InvoiceHub's `.asent/config.json` must set `modules.SATRA.service` to
+`{"kind": "invoicehub_fastapi"}` to use the isolated app/test containers. This setting must be
+present in the **frozen base commit**; adding it only in the candidate head does not enable the
+adapter for that run. The adapter is fixed by ASENT. No Flask adapter is currently supported, so
+Flask projects remain on the explicitly lower-assurance legacy single-process path. See
+[`.asent/` configuration](../asent-config.md#satra-isolated-service-adapter) for the exact edit and
+gate behavior.
+
 ## Where things are
 
 | Path in the container | What it is | Comes from | Mode |

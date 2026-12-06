@@ -78,7 +78,7 @@ AI coding assistants can introduce subtle security regressions across dependenci
 ## 6. What ASENT Cannot Currently Guarantee (Honest Limitations)
 
 - **SABLE**: Bounded to modeled Terraform/HCL S3 and IAM constructs; no live AWS validation, no `terraform apply`, no universal HCL coverage. Research cases not yet independently reviewed remain unreviewed; comparator `B4` shares SABLE correspondence/authorization code and is an internal comparator.
-- **SATRA**: Two-container UDS isolation (`docker-two-container-uds`) is scoped to the configured InvoiceHub/FastAPI adapter; unsupported frameworks receive `LOWER_ASSURANCE` / `NOT_PROVIDED`.
+- **SATRA**: InvoiceHub must configure `modules.SATRA.service = {"kind": "invoicehub_fastapi"}` in the `.asent/config.json` frozen at the gate base; a head-only change does not activate it. This is currently the only isolated-service adapter. Flask and other unsupported frameworks remain `LOWER_ASSURANCE` / `NOT_PROVIDED` on the legacy single-process path. See [SATRA adapter configuration](asent-config.md#satra-isolated-service-adapter).
 - **GUI / External Tools**: Automated browser visual inspection (`browser` subagent hit quota 429; `playwright` not installed) and Linux GUI VS Code Extension Development Host (`xvfb-run` absent) were not executed interactively in WSL; VS Code extension was verified with 161 unit + `ASENT_REAL` CLI tests, and the live dashboard HTTP API was verified directly against `uvicorn`.
 
 ---

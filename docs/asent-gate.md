@@ -6,6 +6,9 @@ asent gate --repository PATH --base REF --head REF [--output-dir DIR] [--data-di
 
 Decides one change (base → head) of a git repository, without the ASENT server, and writes
 `asent-report.json` and `asent-summary.md` to `--output-dir` (default: the current directory).
+The report's `tools` map remains boolean; `tool_diagnostics` records the executable path and failure
+reason for unavailable tools, including runtime probe timeouts. SATRA evidence also records its own
+`runtime_probes` results so a preflight failure remains attached to the SATRA decision.
 
 By default, run storage is temporary and removed after the report is written. `--data-dir DIR`
 preserves the legacy `<DIR>/runtime/` layout. `--runtime-dir DIR` writes directly to that exact

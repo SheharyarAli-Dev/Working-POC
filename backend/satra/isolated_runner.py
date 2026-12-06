@@ -690,8 +690,8 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
                           "app_startup_log": str(result_dir / "app.stdout.log")}
     result = None
     try:
-        with tempfile.TemporaryDirectory(prefix="asent-satra-isolated-") as scratch, \
-             tempfile.TemporaryDirectory(prefix="asent-results-", dir=pytest_runner._results_parent()[0], ignore_cleanup_errors=True) as results:
+        # Docker Desktop rewrites /tmp binds and can remap runner paths sharing the app scratch root.
+        with tempfile.TemporaryDirectory(prefix="asent-satra-isolated-", dir=Path.home()) as scratch,              tempfile.TemporaryDirectory(prefix="asent-satra-runner-", dir=Path.home()) as runner_scratch,              tempfile.TemporaryDirectory(prefix="asent-results-", dir=pytest_runner._results_parent()[0], ignore_cleanup_errors=True) as results:
             scratch = Path(scratch)
             app_source = scratch / "app"
             _safe_app_copy(root, app_source, expected_app_manifest)
@@ -711,7 +711,7 @@ def run_isolated(root, output, *, adapter, trusted_tests_dir, pytest_ini=None, s
             protocol_sha256 = hashlib.sha256(protocol_bytes).hexdigest()
             # Each bind mount has its own trusted tree digest; /app does not verify /asent-app.
             service_snapshot_digest = digest(manifest(service_source))
-            trusted_root, plugin_root = pytest_runner._trusted_layout(scratch, trusted_tests_dir, pytest_ini,
+            trusted_root, plugin_root = pytest_runner._trusted_layout(runner_scratch, trusted_tests_dir, pytest_ini,
                                                                        trusted_data, extra_tests)
             app_expected_mount_digests = {"/app": app_snapshot_digest,
                                           "/asent-app": service_snapshot_digest}

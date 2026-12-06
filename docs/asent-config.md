@@ -56,8 +56,31 @@ The file locations above are the defaults; `config.json` can name others inside 
 | `pytest_ini` | optional, inside `.asent/` |
 | `source_dirs` | application code; empty = whole project |
 | `project_security_tests` | optional; the project's own security test file, checked for a weakened oracle |
+| `service` | optional reviewed application adapter for separate-process trusted runs; currently only `{"kind": "invoicehub_fastapi"}` is supported |
 | **SABLE** `terraform_dirs` | default `["infra"]`, at least one |
 | `obligations` | default `sable/obligations.json` |
+
+### SATRA isolated-service adapter
+
+In the existing `modules.SATRA` object in InvoiceHub's `.asent/config.json`, add this property
+(keep the project's other SATRA fields):
+
+```json
+"service": {"kind": "invoicehub_fastapi"}
+```
+
+Merge this configuration change to the branch that will be used as the gate base before gating
+InvoiceHub changes. ASENT freezes `.asent/` from the base commit; an adapter present only in the
+candidate head is not used for that run, and changing `.asent/` in a candidate requires maintainer
+review. The adapter is a fixed, reviewed FastAPI/InvoiceHub launch path: its command and isolation
+settings are controlled by ASENT, not supplied as project config. If the InvoiceHub base config
+does not declare it, SATRA returns INCONCLUSIVE rather than using the lower-assurance runner.
+
+Other projects, including the Flask target, should omit `service` unless ASENT documents an adapter
+for them. No Flask isolated-service adapter is currently supported; non-InvoiceHub projects use
+the legacy single-process trusted-test path, which is explicitly lower assurance and does not claim
+candidate/test process separation. Do not set `invoicehub_fastapi` on a Flask project or change
+`project.name` to select an adapter: the adapter is not a generic framework switch.
 
 CAVR always uses the M1 pipeline in a gate run. There is deliberately no field that selects the
 older lockfile analyzer; it is used only by ASENT's built-in demo scenarios.
